@@ -2,13 +2,19 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.22728393.svg)](https://doi.org/10.5281/zenodo.22728393)
 
-*Current version **1.4.5-draft** ([10.5281/zenodo.23067353](https://doi.org/10.5281/zenodo.23067353)). The badge is the concept DOI and always resolves to
-the newest; [`SPEC.md` Annex F](SPEC.md) is the revision history, with a version DOI
-for each published version.*
+*Current version **1.4.16-draft**, packaged as `vlc-check` 1.1.0 on PyPI. The newest
+version with a DOI is 1.4.4-draft ([10.5281/zenodo.23067353](https://doi.org/10.5281/zenodo.23067353));
+1.4.5 to 1.4.16 are pending deposit. The badge is the concept DOI and always resolves to
+the newest deposited version; [`SPEC.md` Annex F](SPEC.md) is the revision history, with
+a version DOI for each deposited version.*
 
 **Every AI logging standard now in preparation specifies what to log. None of
 the drafts reviewed provides a machine-checkable way for a reader to establish
 that the log is all of it.**
+
+> **Get your logs graded, free.** Send your log's field names (or grade it yourself
+> in two minutes) and get back its level, every failed requirement, and what it would
+> take to reach L4. → [**GRADE-MY-LOGS.md**](GRADE-MY-LOGS.md)
 
 One of them goes further than the term and **requires** the property:
 prEN 18229-1 defines integrity to include completeness at **3.2.9** (borrowing
@@ -194,6 +200,15 @@ python3 witness/reconcile.py \
   --scope   witness/scope-demo.json
 ```
 
+## A complete log of an agent that has changed (added 2026-12-05)
+
+A log can be complete and unedited while the agent that wrote it has drifted:
+every action permitted, nothing missing, and a different mix of work from the
+one that was approved. VLC-1 does not measure that. A draft companion tool,
+`tools/behaviour_baseline.py`, compares a run against approved runs and refuses
+to give any verdict over a log that fails the checker. It is not a conformance
+level. → [**BEHAVIOUR-BASELINE.md**](BEHAVIOUR-BASELINE.md)
+
 ## Scoring other people's logs
 
 [`THIRD-PARTY.md`](THIRD-PARTY.md) scores eight formats. Six are scored from their
@@ -303,6 +318,33 @@ adopted before the obligation it would serve takes effect.
 [`COMMENT-prEN-18229.md`](COMMENT-prEN-18229.md) is drafted in CEN template form,
 with the caveat — stated in the file — that the drafts must be read in full
 through a national standards body before anything is filed.
+
+**Update 2026-11-28:** contact established with the DIN national committee
+responsible for ISO/IEC 24970 (weeks from publication at last word); the
+prEN 18229-1 comment is in that channel. A second IETF draft in this space,
+draft-sharif-agent-audit-trail, was cross-tested on 2026-11-28 — four
+findings with a runnable kit ([`crosstest/aat/`](crosstest/aat/)) sent to
+its author, the same way the AER-1 findings were. Also 2026-11-28: twenty years of
+major outages (2006-2026, Fastly to the FAA, 25 incidents) replayed as failure
+classes and graded — 25/25 legacy logs L0 with forgeries indistinguishable,
+25/25 instrumented trails L4, every signature attack caught; re-verifiable in
+[`examples/outage-simulations-2006-2026/`](examples/outage-simulations-2006-2026/).
+Distribution since
+2026-11-25: [PyPI (`vlc-check`)](https://pypi.org/project/vlc-check/) and
+the [GitHub Marketplace Action](https://github.com/marketplace/actions/vlc-1-conformance-check).
+
+## The story, the record, the receipts
+
+- [docs/HISTORY.md](docs/HISTORY.md) — the whole arc in one dated page.
+- [docs/posts/](docs/posts/) — milestone write-ups, starting with the first
+  signed verification report (2026-11-26).
+- [docs/case-studies/](docs/case-studies/) — operator case studies, published
+  with each operator's written OK; first: the JIDEC ledger (2026-11-28).
+- [VERIFIED-REPORTS.md](VERIFIED-REPORTS.md) — the registry of issued signed
+  reports.
+- [docs/CORRECTIONS.md](docs/CORRECTIONS.md) — every defect that could have
+  produced a wrong grade on a reachable surface, published with its window.
+- [THIRD-PARTY.md](THIRD-PARTY.md) — every outside contact, with receipts.
 
 ## Licence
 

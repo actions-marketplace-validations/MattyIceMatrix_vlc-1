@@ -4,7 +4,8 @@ VLC-1 conformance checker -- vendor-neutral.
 
     ./conformance.py --log <file> --adapter <adapter.json> [--json]
                      [--expect N] [--expect-structural N]
-                     [--expect-root HEX] [--expect-head HEX] [--mutate M]
+                     [--expect-root HEX] [--expect-head HEX] [--expect-prefix-head HEX[@N|#K]] [--entry-field FIELD]
+                     [--mutate M]
 
 Reads ANY log, in any field naming, given a small declarative adapter that maps
 the producer's field names onto the abstract quantities of VLC-1 clauses 4-7.
@@ -38,7 +39,7 @@ Exit codes (EXT-023):
 """
 import argparse, hashlib, json, os, re, shutil, sys, tempfile
 
-VERSION = "VLC-1 1.4.5-draft"
+VERSION = "VLC-1 1.4.16-draft"
 
 PASS, FAIL, NA = "PASS", "FAIL", "n/a"
 
@@ -155,11 +156,103 @@ def load(path, ad):
             raise LogError(f"record {i} is not parseable as JSON")
         if not isinstance(o, dict):
             raise LogError(f"record {i} is not a JSON object")
+        rb = ad.get("record_binding")
+        if rb:
+            _bind_record(o, i, rb)
         h = dig(o, hf)
         # a hash that is not a string is no binding; it used to reach re.escape
         # and dict keys and crash the checker (EXT-023)
-        out.append(Rec(i, l, o, str(dig(o, cf)) if cf else "?", h if isinstance(h, str) else None))
+        cls = dig(o, cf) if cf else "?"
+        if rb and cf and cls is None and rb.get("unbound_class_field"):
+            # a line that carries no bound record (the end marker) is classed by
+            # a field of the line itself
+            cls = dig(o, rb["unbound_class_field"])
+        out.append(Rec(i, l, o, str(cls) if cf else "?", h if isinstance(h, str) else None))
     return out
+
+
+# 1.4.13-draft (EXT-037). Under sha256-hex-join the entry hash is
+# sha256 over the previous head and ONE field, the content digest. A window
+# declaration's interval and counts, read from the line, are therefore outside
+# every hash: they can be changed and each link still recomputes. They are
+# inside the binding only when read from the record whose bytes the content
+# digest covers (record_binding, "@record.…"). Returns the failure sentence,
+# or None when the mechanism is another one or every counted field is bound.
+def _hex_join_unbound_declaration(ad, lo):
+    if ad["integrity"].get("mechanism") != "sha256-hex-join":
+        return None
+    keys = ["received_field", "lost_field", "refused_field", "refused_complete_since_field",
+            "head_n_field", "head_hash_field"]
+    read = [f for f in (lo.get("interval_fields") or []) if isinstance(f, str)]
+    read += [lo[k] for k in keys if isinstance(lo.get(k), str)]
+    if not ad.get("record_binding"):
+        return ("under sha256-hex-join the hash covers the content digest only: a window "
+                "declaration's interval and counts are outside it, so they can be changed with "
+                "every link intact. Bind the declaration's bytes (record_binding, with the digest "
+                "being the content field) and read the counts from the bound record")
+    loose = sorted({f for f in read if not f.startswith(RECORD_KEY + ".")})
+    if loose:
+        return ("under sha256-hex-join only the bound record is inside the hash; read from the "
+                "line, and so outside it: " + ", ".join(loose))
+    return None
+
+
+# 1.4.7-draft -- record binding (vlc-1 PR #12, with the JIDEC operator's
+# synthetic run in the ledger's real export shape, 2026-11-28). A ledger may
+# bind its records ONE STEP REMOVED: the entry hash covers a digest field
+# (claim_sha256), and the digest is sha256 of the record's bytes, carried on
+# the export line as a string (record_canonical). Nothing in the chain changes
+# when the record is read this way. The checker verifies the step: sha256 of
+# the record string's UTF-8 bytes, EXACTLY AS DELIVERED (no re-canonicalization;
+# the producer's key order is kept), must equal the digest field. Only then is
+# the parsed record lifted to "@record", where later requirements may read it.
+# A record whose bytes do not hash to the digest is an edit the chain cannot
+# see: the delivered set is not the bound set, and the verdict is L0.
+# Opt-in: an adapter without a record_binding block grades exactly as before.
+RECORD_KEY = "@record"
+
+
+def _bind_record(o, i, rb):
+    rf, df = rb["record_field"], rb["digest_field"]
+    # checked on EVERY line, record or not: a line could otherwise carry an
+    # unbound "@record" of its own and have later requirements read it
+    if RECORD_KEY in o:
+        raise LogError(f"record {i}: carries a {RECORD_KEY!r} member of its own; "
+                       f"that name is reserved for the bound record")
+    if rf not in o:
+        return
+    text = o[rf]
+    if not isinstance(text, str):
+        raise LogError(f"record {i}: record binding: {rf!r} is not a string of record bytes")
+    want = o.get(df)
+    if not (isinstance(want, str) and HEX64.match(want)):
+        raise LogError(f"record {i}: record binding: {df!r} is not 64 lowercase hex")
+    if sha256_hex(text.encode("utf-8")) != want:
+        raise LogError(f"record {i}: record binding: sha256 of {rf!r} as delivered "
+                       f"does not equal {df!r}; the record was changed after it was bound")
+    # EXT-034 (opt-in): a ledger may bind records that are not JSON at all (a
+    # Markdown note, say) the same way. With non_object "bind_only" such a
+    # record stays BOUND -- the byte check above has already run -- but is not
+    # lifted: no @record, and the line is classed by unbound_class_field, as
+    # the end marker is. Nothing is read from it, so a declaration whose bytes
+    # do not parse is simply absent, and its window fails tiling or the tail
+    # check. JSON that is ambiguous (duplicate names, non-finite numbers) is
+    # still refused in either mode. Default "refuse" grades exactly as before.
+    bind_only = rb.get("non_object", "refuse") == "bind_only"
+    try:
+        rec = json.loads(text, object_pairs_hook=_no_duplicate_names,
+                         parse_constant=_reject_nonfinite)
+    except LogError as e:
+        raise LogError(f"record {i}: record binding: {e}")
+    except Exception:
+        if bind_only:
+            return
+        raise LogError(f"record {i}: record binding: {rf!r} is not parseable as JSON")
+    if not isinstance(rec, dict):
+        if bind_only:
+            return
+        raise LogError(f"record {i}: record binding: {rf!r} is not a JSON object")
+    o[RECORD_KEY] = rec
 
 
 # ===========================================================================
@@ -192,6 +285,23 @@ def strip_hash_suffix(raw, hexhash):
     if not m:
         return None
     return raw[: m.start()]
+
+
+def strip_trailing_members(raw, names):
+    """For prev-join-raw logs: the hashed text is the raw record minus its
+    trailing seal members (its own hash, and any signature over that hash),
+    stripped by NAME from the end in reverse declared order. The family's
+    contract is that the producer appends the seal members last, so stripping
+    them textually reproduces the exact bytes the producer hashed -- no
+    parse/re-serialize round trip to diverge on. A member that is absent or
+    not trailing returns None: no recomputable binding, never a guessed one."""
+    text = raw.rstrip()
+    for name in reversed(names):
+        m = re.search(r',\s*"' + re.escape(name) + r'"\s*:\s*(?:"(?:[^"\\]|\\.)*"|null)\s*\}\s*$', text)
+        if not m:
+            return None
+        text = text[: m.start()] + "}"
+    return text
 
 
 # --- RFC 8785 (JCS) canonicalization, guarded subset (1.4.5-draft) -----------
@@ -258,6 +368,48 @@ def _drop_path(d, path):
     cur.pop(parts[-1], None)
 
 
+CBOR_TYPES = ("uint", "text", "bytes-hex")
+
+
+def _cbor_head(major, n):
+    """CBOR initial byte(s) for a major type and an argument, shortest form (RFC 8949 4.2.1)."""
+    if n < 24:
+        return bytes([major << 5 | n])
+    for add, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+        if n < 1 << (8 * size):
+            return bytes([major << 5 | add]) + n.to_bytes(size, "big")
+    raise ValueError("argument does not fit 64 bits")
+
+
+def cbor_array(values):
+    """Deterministic CBOR for a definite-length array of (value, type) pairs, or None.
+    The guarded subset and nothing else: uint (a JSON integer 0..2^64-1), text (a JSON
+    string, UTF-8), bytes-hex (a JSON string of lower-case hex, encoded as a byte string).
+    A value outside its declared type returns None -- "no recomputable binding" -- rather
+    than a guess: no floats, no negatives, no maps, no tags, no indefinite lengths."""
+    out = [_cbor_head(4, len(values))]
+    for v, t in values:
+        if t == "uint":
+            if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v < 1 << 64:
+                return None
+            out.append(_cbor_head(0, v))
+        elif t == "text":
+            if not isinstance(v, str):
+                return None
+            try:
+                b = v.encode("utf-8")
+            except UnicodeEncodeError:
+                return None
+            out.append(_cbor_head(3, len(b)) + b)
+        elif t == "bytes-hex":
+            if not isinstance(v, str) or len(v) % 2 or not re.fullmatch(r"[0-9a-f]*", v):
+                return None
+            out.append(_cbor_head(2, len(v) // 2) + bytes.fromhex(v))
+        else:
+            return None
+    return b"".join(out)
+
+
 def rec_hash(prev, r, ad, prev_raw=b""):
     """Recompute the binding for one record. Returns hex or None."""
     mech = ad["integrity"]["mechanism"]
@@ -289,6 +441,20 @@ def rec_hash(prev, r, ad, prev_raw=b""):
         # ASCII-only names and values canon() equals RFC 8785 JCS.
         body = {f: r.obj[f] for f in ad["integrity"]["hash_fields"] if f in r.obj}
         return sha256_hex(canon(body).encode())
+    if mech == "sha256-cbor-fields":
+        # sha256-canonical-fields with a different serialization: the hash covers exactly
+        # the adapter's declared hash_fields, the predecessor link included, as one
+        # deterministic CBOR array IN THE DECLARED ORDER, each field encoded by its
+        # declared integrity.cbor_types entry: sha256(cbor([rec[f] for f in hash_fields])).
+        # An array is positional, so every declared field must be present: a record
+        # missing one, or carrying a value outside its declared type, has no recomputable
+        # binding. First producer scored: tegmentum/secure-log (captured 2026-12-06).
+        types = ad["integrity"].get("cbor_types") or {}
+        hfs = ad["integrity"]["hash_fields"]
+        if any(f not in r.obj for f in hfs):
+            return None
+        enc = cbor_array([(r.obj[f], types.get(f)) for f in hfs])
+        return sha256_hex(enc) if enc is not None else None
     if mech == "sha256-hex-join":
         # A chain over per-record digests the log already carries, joined to the
         # predecessor as text: head = SHA-256(record[content_field] + separator +
@@ -323,6 +489,28 @@ def rec_hash(prev, r, ad, prev_raw=b""):
         clone = json.loads(json.dumps(r.obj))
         _drop_path(clone, hf)
         return sha256_hex(canon_jcs(clone).encode("utf-8"))
+    if mech == "sha256-prev-join-raw":
+        # A chain over each record's own raw text joined to its predecessor's
+        # hex digest: hash = SHA-256(hex(prev) + separator + text), where text
+        # is the raw record minus its trailing seal members (declared in
+        # integrity.seal_fields: the record's own hash, and any signature over
+        # that hash). The shape of a producer that serializes the record once,
+        # hashes prev + separator + that serialization, then appends the hash
+        # and signature as the trailing members -- common in JavaScript
+        # ledgers built on JSON.stringify, whose key order is insertion order
+        # and therefore NOT canonical: only the raw bytes are authoritative,
+        # which is why this family strips text rather than re-serializing.
+        # The record's carried prev-link field sits INSIDE text, so it is
+        # hashed as delivered; the EXT-013 link check in check_l1 compares it
+        # with the true predecessor, and a re-linked record also changes the
+        # join prefix and so fails the recompute.
+        if not r.hash:
+            return None
+        text = strip_trailing_members(r.raw, ad["integrity"]["seal_fields"])
+        if text is None:
+            return None
+        sep = ad["integrity"].get("separator", "|")
+        return sha256_hex((prev.hex() + sep).encode() + text.encode())
     raise AdapterError(f"unknown integrity.mechanism {mech!r}")
 
 
@@ -340,6 +528,18 @@ def _read_fields(ad):
             for k, v in node.items():
                 p = f"{path}.{k}" if path else k
                 if p in ("integrity.hash_field", "integrity.end_marker.head_field"):
+                    continue
+                # 1.4.7-draft: the record string is anchored by the binding
+                # load() verifies (its sha256 must equal the hashed digest
+                # field), and a signature authenticates itself against a key
+                # the verifier pins; neither needs to be in hash_fields
+                if p in ("record_binding.record_field", "signatures.sig_field"):
+                    continue
+                # 1.4.15-draft: the fields of a signed checkpoint are read from the end
+                # marker and authenticated by its signature under the adapter's key (or,
+                # for the range and the Merkle root, by fields inside that signed message);
+                # the entry hash does not cover them and does not need to
+                if p == "integrity.end_marker.signed_checkpoint":
                     continue
                 if (k == "field" or k.endswith("_field")) and isinstance(v, str):
                     out.append((p, v))
@@ -372,7 +572,15 @@ def check_canonical_fields_adapter(recs, ad):
         return "prev_field must be declared and listed in hash_fields (the link is part of the hashed object)"
     if hf in hfs:
         return f"hash_field {hf!r} cannot be an input to its own hash"
-    unanchored = sorted({(p, f) for p, f in _read_fields(ad) if f.split(".")[0] not in hfs})
+    # 1.4.7-draft: a field under the bound record ("@record.…") is anchored
+    # when, and only when, the record binding is declared and its digest field
+    # is itself covered by hash_fields -- then the chain binds the digest, the
+    # digest binds the bytes, and load() has verified the step.
+    rb = ad.get("record_binding") or {}
+    rec_anchored = bool(rb) and rb.get("digest_field") in hfs
+    unanchored = sorted({(p, f) for p, f in _read_fields(ad)
+                         if f.split(".")[0] not in hfs
+                         and not (rec_anchored and f.split(".")[0] == RECORD_KEY)})
     if unanchored:
         return ("fields read by later requirements are not covered by hash_fields (unanchored): " +
                 ", ".join(f"{f} (via {p})" for p, f in unanchored))
@@ -410,9 +618,21 @@ class Ctx:
     signature: merkle-tlog only -- whether the checkpoint's signature was
     verified; None for every other mechanism (and then not reported)."""
 
-    def __init__(self, expect_root=None, expect_head=None):
+    def __init__(self, expect_root=None, expect_head=None, operator_key=None, expect_prefix_head=None,
+                 prefix_entry=None, entry_field=None):
         self.expect_root = expect_root.lower() if expect_root else None
         self.expect_head = expect_head.lower() if expect_head else None
+        # 1.4.12-draft (#37): a head held at an EARLIER length, (hex, n or None).
+        self.expect_prefix = expect_prefix_head
+        self.prefix_result = None
+        # 1.4.16-draft: HEX#K, the head held at the record whose ENTRY NUMBER
+        # is K, and the field that number is read from (--entry-field, or the
+        # adapter's integrity.ordinal.field).
+        self.prefix_entry = prefix_entry
+        self.entry_field = entry_field
+        # 1.4.7-draft: the operator's Ed25519 public key (64 hex), pinned by
+        # the verifier out of band, for signatures.mode "key_statement_hop"
+        self.operator_key = operator_key.lower() if operator_key else None
         self.end_bound = False
         self.signature = None
 
@@ -757,17 +977,76 @@ def check_l1_merkle(recs, ad, res, ctx):
     return got.hex()
 
 
+def check_signed_checkpoint(end, body, ad, sc):
+    """1.4.15-draft. An end marker that is not a link in the chain but is SIGNED: the
+    producer's checkpoint over the head. Returns (True, note) or (False, why).
+    The signed message is SHA-256 over a deterministic CBOR array of the declared fields
+    (sha256-cbor-fields' encoding): each value read from the checkpoint record, except
+    the fields the adapter says the producer takes from the last entry it covers, and
+    the fields the adapter declares constant. The key is the ADAPTER's, never one the
+    log carries. Where the checkpoint states the range of ordinals it covers, that
+    range must end at the last delivered entry and every entry in it must be present;
+    where it states a Merkle root, the root is recomputed over those entries' hashes
+    (pairs as SHA-256(left || right), an odd node promoted unchanged)."""
+    last = body[-1].obj if body else {}
+    consts, borrowed = sc.get("constants") or {}, sc.get("from_last_record") or []
+    vals = []
+    for f in sc["hash_fields"]:
+        v = consts[f] if f in consts else (last.get(f) if f in borrowed else end.obj.get(f))
+        vals.append((v, sc["cbor_types"].get(f)))
+    enc = cbor_array(vals)
+    if enc is None:
+        return False, "the checkpoint's signed fields are not all present in their declared types"
+    sig = end.obj.get(sc["signature_field"])
+    if not isinstance(sig, str) or not re.fullmatch(r"[0-9a-f]{128}", sig):
+        return False, "the checkpoint carries no 64-byte lower-case hex signature"
+    if not ed25519_verify(bytes.fromhex(sc["public_key"]), hashlib.sha256(enc).digest(), bytes.fromhex(sig)):
+        return False, "the checkpoint's Ed25519 signature does not verify under the adapter's key"
+    rng = sc.get("range_fields")
+    if rng:
+        of = (ad["integrity"].get("ordinal") or {}).get("field")
+        lo, hi = end.obj.get(rng[0]), end.obj.get(rng[1])
+        ints = all(isinstance(x, int) and not isinstance(x, bool) for x in (lo, hi))
+        seg = [r for r in body if ints and isinstance(r.obj.get(of), int) and lo <= r.obj[of] <= hi]
+        if not ints or not seg or seg[-1] is not body[-1] or len(seg) != hi - lo + 1:
+            return False, ("the signed checkpoint covers a range that does not end at the last delivered "
+                           "entry, or an entry in it is missing")
+        mf = sc.get("merkle_root_field")
+        if mf:
+            try:
+                level = [bytes.fromhex(r.hash) for r in seg]
+            except (TypeError, ValueError):
+                return False, "an entry in the signed range carries no hash"
+            while len(level) > 1:
+                nxt = [hashlib.sha256(level[i] + level[i + 1]).digest() for i in range(0, len(level) - 1, 2)]
+                if len(level) % 2:
+                    nxt.append(level[-1])
+                level = nxt
+            if level[0].hex() != end.obj.get(mf):
+                return False, "the signed Merkle root is not the root of the entries the checkpoint covers"
+    return True, ("the checkpoint is not a link in the chain, but its Ed25519 signature verifies under the "
+                  "adapter's key over a message that names the recomputed head"
+                  + (", the range of entries it covers and their Merkle root" if rng and sc.get("merkle_root_field") else "")
+                  + "; dropping records from the tail and rewriting the checkpoint needs the signing key. "
+                  "Whether anyone but the logger holds that key is VLC-L5's question, not this one")
+
+
 def check_l1(recs, ad, res, ctx):
     mech = ad["integrity"]["mechanism"]
     if mech == "none":
+        if ctx.expect_prefix:
+            raise UsageError("--expect-prefix-head needs an integrity mechanism; this adapter declares none")
         res.fail("VLC-L1-1", "adapter declares no integrity binding")
         res.fail("VLC-L1-2", "no mechanism to recompute")
         res.fail("VLC-L1-3", "no end marker binding")
         return None
     if mech == "merkle-tlog":
+        if ctx.expect_prefix:
+            raise UsageError("--expect-prefix-head is for the hash-chain mechanisms; under merkle-tlog a root "
+                             "held at an earlier tree size is --expect-root")
         return check_l1_merkle(recs, ad, res, ctx)
 
-    if mech == "sha256-canonical-fields":
+    if mech in ("sha256-canonical-fields", "sha256-cbor-fields"):
         why = check_canonical_fields_adapter(recs, ad)
         if why:
             res.fail("VLC-L1-1", why)
@@ -809,7 +1088,16 @@ def check_l1(recs, ad, res, ctx):
     # the final record may carry the end-marker class.
     if mech == "sha256-hex-join" and ad.get("record_class_field"):
         lc = ad["integrity"].get("link_class")
+        # 1.4.13-draft (EXT-037): a class read from the BOUND record is inside
+        # the binding (content digest -> record bytes -> the class member), so
+        # relabelling it changes the digest and the rule's reason does not apply.
+        # A line that carries no bound record is classed by the line itself, as
+        # before, and must still be the link class.
+        cfp = ad["record_class_field"]
+        class_is_bound = bool(ad.get("record_binding")) and cfp.startswith(RECORD_KEY + ".")
         for r in body:
+            if r.cls != lc and class_is_bound and dig(r.obj, cfp) is not None:
+                continue
             if r.cls != lc:
                 res.fail("VLC-L1-1", f"record {r.i} has class {r.cls!r}: under sha256-hex-join the class is "
                                      f"not bound, so every interior record must be a {lc!r} chain link")
@@ -822,8 +1110,30 @@ def check_l1(recs, ad, res, ctx):
     # or reordering records left every hash valid. The link is checked here.
     link_field = (ad["integrity"].get("prev_field")
                   if mech in ("sha256-prev-field", "sha256-canonical-fields", "sha256-hex-join",
-                              "sha256-chain-jcs-nested") else None)
+                              "sha256-chain-jcs-nested", "sha256-prev-join-raw",
+                              "sha256-cbor-fields") else None)
+    # EXT-035 (1.4.10-draft). Opt-in: integrity.ordinal. Every link can recompute
+    # on a log that has lost a record: remove one, re-derive the later links and
+    # the end marker, leave the survivors' numbers as issued, and nothing in the
+    # chain is wrong. Where the adapter declares the producer's ordinal, the walk
+    # reads it as well as the links. This catches a gap or a repeat in the
+    # numbering and nothing more: a forger who also renumbers the survivors
+    # leaves a clean sequence, and only a head held independently of the log from
+    # after the removal catches that. The report says so.
+    ordn = ad["integrity"].get("ordinal")
+    want = ordn.get("start", 1) if ordn else None
+    heads = []                 # heads[k-1]: the running head after k body records (#37)
+    raws = []
     for r in body:
+        if ordn:
+            got = dig(r.obj, ordn["field"])
+            if isinstance(got, bool) or not isinstance(got, int) or got != want:
+                res.fail("VLC-L1-1", f"record {r.i} carries {ordn['field']} {got!r} where {want} is expected: "
+                                     f"the declared ordinal does not run {ordn.get('start', 1)}, "
+                                     f"{ordn.get('start', 1) + 1}, ... without a gap or a repeat, so a record "
+                                     f"was removed, inserted or reordered and the later links re-derived")
+                return None
+            want += 1
         if link_field is not None and str(dig(r.obj, link_field) or "") != prev.hex():
             res.fail("VLC-L1-1", f"record {r.i} does not link to its predecessor")
             return None
@@ -837,6 +1147,8 @@ def check_l1(recs, ad, res, ctx):
         prev_raw = r.raw.encode()
         if h:
             prev = bytes.fromhex(h)
+        heads.append(prev)
+        raws.append(prev_raw)
 
     if end is not None:
         head_src = end.obj
@@ -872,12 +1184,28 @@ def check_l1(recs, ad, res, ctx):
                 end_bound = True
                 prev = bytes.fromhex(h)
         ctx.end_bound = end_bound
+        signed = (check_signed_checkpoint(end, body, ad, em["signed_checkpoint"])
+                  if em.get("signed_checkpoint") else None)
+        if ordn and ordn.get("end_marker_field"):
+            last_ord = want - 1
+            mk_ord = dig(end.obj, ordn["end_marker_field"])
+            if isinstance(mk_ord, bool) or mk_ord != last_ord:
+                res.fail("VLC-L1-1", f"end marker carries {ordn['end_marker_field']} {mk_ord!r} over a last "
+                                     f"record whose ordinal is {last_ord}: the marker counts records that "
+                                     f"were not delivered")
+                return None
         if claimed is None:
             res.fail("VLC-L1-3", "end marker carries no head value")
         elif not head_ok:
             res.fail("VLC-L1-3", "end marker head does not match the recomputed binding")
         elif end_bound:
             res.ok("VLC-L1-3", "end marker is bound by the chain and names the recomputed head")
+        elif signed is not None and signed[0]:
+            res.ok("VLC-L1-3", signed[1])
+        elif signed is not None:
+            # a declared signed checkpoint that does not verify is a failure even against
+            # a supplied head: the log presents a signature and it is wrong
+            res.fail("VLC-L1-3", signed[1])
         elif ctx.expect_head:
             # the final head is compared with the independent value below; a
             # mismatch there fails VLC-L1-1 and the level with it
@@ -905,16 +1233,174 @@ def check_l1(recs, ad, res, ctx):
         res.fail("VLC-L1-1", f"final head {prev.hex()[:16]}... does not equal the independently "
                              f"supplied head {ctx.expect_head[:16]}...")
         return None
+    prefix_note = ""
+    if ctx.expect_prefix:
+        why = _check_prefix_head(ctx, ad, body, heads, raws, end, link_field, ordn)
+        if why:
+            res.fail("VLC-L1-1", why)
+            return None
+        pr = ctx.prefix_result
+        tail = (f"; records {pr['matched_at'] + 1} to {len(body)} are chain-consistent and bound only by "
+                f"the log's own end marker, NOT by the held value" if pr["matched_at"] < len(body) else "")
+        prefix_note = (f"; records 1 to {pr['matched_at']} are anchored by a value held independently of "
+                       f"the log ({pr['form']} at length {pr['matched_at']})" + tail)
+        lb = pr.get("located_by")
+        if lb:
+            prefix_note += (f"; the held value was placed by entry number {lb['entry']} in field {lb['field']!r}, "
+                            + ("which the chain binds" if lb["hash_bound"] else
+                               "which the hash does not cover: the number located the record and the match "
+                               "is the held value's, so it is not shown that this record was entry "
+                               f"{lb['entry']} when the value was taken"))
     anchored = [k for k, v in (("root", ctx.expect_root), ("head", ctx.expect_head)) if v]
+    ord_note = prefix_note
+    if ordn:
+        ord_note = prefix_note + (f"; the declared ordinal {ordn['field']!r} runs {ordn.get('start', 1)} to {want - 1} "
+                    f"without a gap (a removal with the survivors renumbered leaves no gap and is "
+                    f"detectable only against a head held from after it)")
     if anchored:
         res.ok("VLC-L1-1", "chain consistent AND its " + " and ".join(anchored) +
-                           " equal the value(s) supplied independently of the log")
+                           " equal the value(s) supplied independently of the log" + ord_note)
+    elif ctx.expect_prefix:
+        res.ok("VLC-L1-1", "chain consistent from the root the log states" + ord_note)
     else:
         res.ok("VLC-L1-1", "chain consistent from the root the log states; a complete "
                            "rewrite is detectable only against an independently held root or head "
-                           "(--expect-root / --expect-head)")
+                           "(--expect-root / --expect-head)" + ord_note)
     _l1_declared(ad, res)
     return prev.hex()
+
+
+def _check_prefix_head(ctx, ad, body, heads, raws, end, link_field, ordn):
+    """--expect-prefix-head HEX[@N] (1.4.12-draft, issue 37).
+
+    A head someone held when the log was SHORTER. Under merkle-tlog,
+    --expect-root already takes a root held at an earlier tree size; the hash
+    chains had no equivalent, so a peer's held head could only be used against
+    an export cut at exactly that length by hand.
+
+    Two forms are tried. HEAD: the running head after exactly N body records
+    (after some prefix, when N is not given). MARKER: for an adapter whose end
+    marker is bound by the chain, the end marker as it would have stood after N
+    records, rebuilt with the adapter's own recipe; N is required, and the form
+    exists only under sha256-canonical-fields, where a record's hash is a
+    function of its parsed fields and so can be rebuilt.
+
+    Rebuilding the marker needs to know which of its fields move with the
+    length. The head and the link do, by declaration. Any other hashed field
+    is taken from record N when the adapter's ordinal names it, or when the
+    DELIVERED marker carries the delivered last record's value for it. That
+    second rule reads the log, which is what an attacker controls -- and it
+    cannot produce a false match: the result is compared with a SHA-256 the
+    verifier brought, so a wrong guess about the recipe can only fail.
+
+    HEX#K (1.4.16-draft). The verifier states the ENTRY NUMBER the value was
+    held at, which is what a peer's receipt usually carries, instead of a
+    count of records; a chain that does not start at 1 no longer needs the
+    subtraction that produced a false "truncated" in review (entry 281 of a
+    chain starting at 40 is length 242). The number is read from the adapter's
+    integrity.ordinal.field, or from --entry-field where the mechanism cannot
+    bind one. K only LOCATES a record; it then becomes the length N and
+    everything above applies unchanged. A field the hash does not cover can be
+    relabelled by whoever wrote the log, and that cannot produce a false
+    match: wherever K is made to point, the running head there must equal a
+    SHA-256 the verifier brought. What an unbound number cannot show is that
+    the matching record really was entry K, and the report says so.
+
+    Returns a failure sentence, or None with ctx.prefix_result set.
+    """
+    want_hex, n = ctx.expect_prefix
+    total = len(body)
+    located = None
+    if ctx.prefix_entry is not None:
+        k_entry = ctx.prefix_entry
+        bound = bool(ordn) and ctx.entry_field in (None, ordn["field"])
+        ef = ctx.entry_field or (ordn["field"] if ordn else None)
+        if ef is None:
+            raise UsageError("--expect-prefix-head HEX#K needs to know where the entry number is: this adapter "
+                             "declares no integrity.ordinal, so name the field with --entry-field")
+        nums = [dig(r.obj, ef) for r in body]
+        ints = [v for v in nums if isinstance(v, int) and not isinstance(v, bool)]
+        at = [i for i, v in enumerate(nums) if isinstance(v, int) and not isinstance(v, bool) and v == k_entry]
+        if len(at) > 1:
+            return (f"entry number {k_entry} is carried by {len(at)} records in field {ef!r} (records "
+                    f"{', '.join(str(i + 1) for i in at[:5])}); a held head cannot be placed")
+        if not at:
+            if not ints:
+                return f"no record carries an integer in field {ef!r}, so entry {k_entry} cannot be located"
+            if k_entry > max(ints):
+                return (f"truncated below the held entry: the value was held at entry {k_entry} and the "
+                        f"export's last entry is {max(ints)}")
+            return (f"no record carries entry number {k_entry} in field {ef!r} (the export runs "
+                    f"{min(ints)} to {max(ints)}): the entry was removed, or the value was held at a "
+                    f"different log")
+        n = at[0] + 1
+        located = {"entry": k_entry, "field": ef, "hash_bound": bound}
+    def elsewhere():
+        """A length was asserted and is wrong, but the value IS this log's head
+        at another length. Still a failure. The commonest cause is an entry
+        number passed as a length on a chain that does not start at 1
+        (reviewing PR 39: entry 281 is length 242), and "truncated" or
+        "rewritten" would send the reader the wrong way."""
+        other = [k for k in range(1, total + 1) if heads[k - 1].hex() == want_hex]
+        if located and other:
+            e = dig(body[other[0] - 1].obj, located["field"])
+            return (f". The value is this log's running head at length {other[0]} (entry {e}), not at "
+                    f"entry {located['entry']}")
+        return (f". The value is this log's running head at length {other[0]}, not {n}: N is a count of "
+                f"records, not an entry number") if other else ""
+
+    if n is not None and n > total:
+        return (f"truncated below the held length: the value was held at length {n} and the export "
+                f"holds {total} record(s)") + elsewhere()
+
+    def marker_at(k):
+        em = ad["integrity"].get("end_marker") or {}
+        if (ad["integrity"]["mechanism"] != "sha256-canonical-fields" or end is None
+                or not em.get("self_bound", True) or not end.hash):
+            return None
+        head = heads[k - 1].hex()
+        obj = dict(end.obj)
+        obj[em.get("head_field", "head")] = head
+        if link_field is not None:
+            obj[link_field] = head
+        last, at = body[-1].obj, body[k - 1].obj
+        moving = {ordn["end_marker_field"]: ordn["field"]} if ordn and ordn.get("end_marker_field") else {}
+        for f in ad["integrity"]["hash_fields"]:
+            if f in (em.get("head_field", "head"), link_field) or f not in obj:
+                continue
+            src = moving.get(f, f)
+            if f in moving or (src in last and last[src] == end.obj[f]):
+                if src not in at:
+                    return None
+                obj[f] = at[src]
+        return rec_hash(heads[k - 1], Rec(end.i, end.raw, obj, end.cls, end.hash), ad, raws[k - 1])
+
+    hit = form = None
+    if n is not None:
+        if heads[n - 1].hex() == want_hex:
+            hit, form = n, "the running head"
+        elif marker_at(n) == want_hex:
+            hit, form = n, "the end marker rebuilt"
+    else:
+        for k in range(total, 0, -1):
+            if heads[k - 1].hex() == want_hex:
+                hit, form = k, "the running head"
+                break
+    if hit is None:
+        where = f"at length {n}" if n is not None else "at any length"
+        if located:
+            where = f"at entry {located['entry']} (record {n} of this export)"
+        why = (f"no prefix produces the held value {want_hex[:16]}... {where}: the log was rewritten at or "
+               f"below the held length, or it is a different log")
+        if n is not None:
+            why += elsewhere()
+        return why
+    ctx.prefix_result = {"value": want_hex, "requested_n": n, "matched_at": hit, "form": form,
+                         "anchored_by_held_value": [1, hit],
+                         "chain_consistent_only": [hit + 1, total] if hit < total else None}
+    if located:     # present only for HEX#K, so no existing report gains a key
+        ctx.prefix_result["located_by"] = located
+    return None
 
 
 def _l1_declared(ad, res):
@@ -943,6 +1429,319 @@ def _l1_declared(ad, res):
 
 
 # ===========================================================================
+# LEVEL 2 -- windowed declarations (1.4.6-draft)
+# ---------------------------------------------------------------------------
+def check_signature_hop(recs, ad, ctx):
+    """1.4.7-draft, signatures.mode "key_statement_hop" (vlc-1 PR #12): a
+    declaration is the PRODUCER's word only if the producer signed it. Two
+    tiers, one hop. The operator key stays cold and is pinned by the verifier
+    out of band (--operator-key); it signs key statements, each naming a
+    working ledger key. Every record of a signed class must be signed by a
+    ledger key that a valid key statement named EARLIER in the delivered set.
+
+    The signature is Ed25519 (RFC 8032) over the bound record's bytes exactly
+    as delivered (record_binding.record_field), carried on the line in
+    sig_field as {alg, key_id, sig}. A key id is sha256 of the 32 public key
+    bytes. Returns a list of problems; empty when every hop verifies."""
+    sg = ad["signatures"]
+    rf = (ad.get("record_binding") or {}).get("record_field")
+    sf = sg["sig_field"]
+    op_hex = ctx.operator_key if ctx else None
+    if not op_hex:
+        return ["the adapter declares signed declarations, but no operator key was pinned "
+                "(--operator-key): the hop cannot be checked from the log alone"]
+    op_pub = bytes.fromhex(op_hex)
+    op_kid = sha256_hex(op_pub)
+    stmt_cls, signed = sg["statement_class"], set(sg["signed_classes"])
+    ledger = {}                 # key_id -> public key bytes, named so far
+    problems = []
+
+    def sig_ok(r, kid, pub):
+        s = r.obj.get(sf)
+        if not isinstance(s, dict) or s.get("alg") != "Ed25519" or s.get("key_id") != kid:
+            return f"record {r.i}: carries no Ed25519 {sf} by key {str(kid)[:12]}"
+        raw = s.get("sig")
+        if not (isinstance(raw, str) and re.fullmatch(r"[0-9a-f]{128}", raw)):
+            return f"record {r.i}: {sf}.sig is not 64 bytes of lowercase hex"
+        msg = r.obj.get(rf)
+        if not isinstance(msg, str):
+            return f"record {r.i}: no bound record bytes to verify the signature over"
+        if not ed25519_verify(pub, msg.encode("utf-8"), bytes.fromhex(raw)):
+            return f"record {r.i}: the signature does not verify"
+        return None
+
+    for r in recs:                      # delivered order is chain order
+        if r.cls == stmt_cls:
+            if dig(r.obj, sg["statement_operator_key_id_field"]) != op_kid:
+                problems.append(f"record {r.i}: the key statement names an operator key "
+                                f"other than the pinned one")
+                continue
+            why = sig_ok(r, op_kid, op_pub)
+            if why:
+                problems.append(why + " (key statement, operator key)")
+                continue
+            lk = dig(r.obj, sg["statement_key_field"])
+            lpub = lk.get("public_key") if isinstance(lk, dict) else None
+            if not (isinstance(lpub, str) and re.fullmatch(r"[0-9a-f]{64}", lpub)) \
+                    or lk.get("alg") != "Ed25519" or lk.get("key_id") != sha256_hex(bytes.fromhex(lpub)):
+                problems.append(f"record {r.i}: the named key is not an Ed25519 key whose id "
+                                f"is the sha256 of its bytes")
+                continue
+            ledger[lk["key_id"]] = bytes.fromhex(lpub)
+        elif r.cls in signed:
+            kid = dig(r.obj, sg["signer_key_id_field"])
+            if kid not in ledger:
+                problems.append(f"record {r.i}: its signer is not a key the operator named "
+                                f"before it")
+                continue
+            why = sig_ok(r, kid, ledger[kid])
+            if why:
+                problems.append(why)
+    return problems
+
+
+def check_l2_windowed(recs, ad, res, lo, delivered, ctx=None):
+    """loss.mode "windowed_declaration": the producer declares production per
+    window, inside chained declaration records (checkpoints). Designed with
+    the first L2 walk (issue #12): each declaration carries an ordinal window
+    [from, to] and the counts {received, refused, lost} for that window, with
+    received = written-in-window + refused + lost. The verifier:
+
+      * closes the identity PER WINDOW against its own count of delivered
+        records whose ordinal lies in the window,
+      * requires the windows to tile the ordinal line from the declared start
+        with no gap and no overlap,
+      * allows an undeclared TAIL after the last window only if its ordinals
+        are contiguous -- records awaiting their window's declaration. A gap
+        in the tail is a loss nobody has declared. What a tail CANNOT show is
+        a drop before an ordinal was assigned; that stays invisible until the
+        window's declaration closes over it, and the note says so.
+
+    produced (global) = sum of received over the declarations; the identity
+    closes as delivered + declared(refused+lost) == produced over the
+    declared span, with the tail reported alongside.
+
+    Adapter keys (under "loss"): declaration_class, interval_fields
+    [from_field, to_field], received_field, lost_field, refused_field
+    (optional: omit to keep refusals out of scope), event_ordinal_field,
+    ordinal_start (integer, default 1), refused_complete_since_field
+    (optional, 1.4.9-draft: the ordinal from which refusals are counted).
+    """
+    def count(v, where):
+        # EXT-023 discipline: a count is a non-negative JSON integer or nothing
+        return v if type(v) is int and v >= 0 else None
+
+    dc = lo.get("declaration_class")
+    iv = lo.get("interval_fields")
+    rf = lo.get("received_field")
+    lf = lo.get("lost_field")
+    ff = lo.get("refused_field")          # optional: refusals in scope or not
+    # 1.4.9-draft (PR #12): the first declared window may start before the
+    # producer began counting refusals. refused_complete_since is the ordinal
+    # from which every refusal in the window is counted; refusals of offers
+    # made before it are in neither `refused` nor `received`. Rules, as the
+    # operator stated them: from <= v <= to + 1; only the FIRST window may
+    # have v > from (every later window has v == from); the window still
+    # closes as before. The span from..v-1 makes no refusal claim: it is a
+    # stated boundary, reported as such, not a loss. Absent field = from,
+    # which is what a declaration meant before the field existed.
+    rcf = lo.get("refused_complete_since_field")
+    ordf = lo.get("event_ordinal_field")
+    start = lo.get("ordinal_start", 1)
+    if not dc or not iv or not rf or not lf or not ordf or type(start) is not int:
+        res.fail("VLC-L2-1", "windowed_declaration needs declaration_class, interval_fields, "
+                             "received_field, lost_field, event_ordinal_field and an integer "
+                             "ordinal_start")
+        res.fail("VLC-L2-5", "no completeness identity is computable")
+        return None
+
+    # The unit is the BOUND RECORD, whatever its class: in this mode the
+    # producer's written_in_window is to-from+1 "read from the chain itself"
+    # (issue #12), which counts checkpoints and batch records like any other
+    # entry -- so the verifier's window count does too. The adapter's boundary
+    # note says what the unit means operationally.
+    # EXT-027 (2026-11-28, reported by the JIDEC operator from their synthetic
+    # run in the ledger's real export shape): the end marker is the FRAME, not
+    # a record of the chain, exactly as the delivered set already treats it.
+    # Counting it here broke both ways: a marker carrying the n of the head it
+    # binds (the live ledger's numbering) read as a duplicate ordinal, and a
+    # marker numbered n+1 (the template's) was reported as a tail record
+    # awaiting declaration. Marker classes are left out of the ordinal set.
+    markers = set(ad.get("marker_classes", []))
+    by_ord = {}
+    dup_ord = []
+    for r in recs:
+        if r.cls in markers:
+            continue
+        o = dig(r.obj, ordf)
+        if type(o) is int:
+            if o in by_ord:
+                dup_ord.append(o)
+            by_ord[o] = r
+
+    produced = 0
+    declared = 0
+    n_decls = 0
+    problems = []
+    windows = []
+    for r in recs:
+        if r.cls != dc:
+            continue
+        n_decls += 1
+        a, b = dig(r.obj, iv[0]), dig(r.obj, iv[1])
+        rec_v = count(dig(r.obj, rf), f"record {r.i} {rf!r}")
+        lost_v = count(dig(r.obj, lf), f"record {r.i} {lf!r}")
+        ref_v = count(dig(r.obj, ff), f"record {r.i} {ff!r}") if ff else 0
+        if type(a) is not int or type(b) is not int or a < start or b < a:
+            problems.append(f"record {r.i}: window {a!r}..{b!r} is missing or malformed")
+            continue
+        if rec_v is None or lost_v is None or ref_v is None:
+            problems.append(f"record {r.i}: received/refused/lost must be non-negative "
+                            f"JSON integers")
+            continue
+        got = sum(1 for o in by_ord if a <= o <= b)
+        if got + ref_v + lost_v != rec_v:
+            problems.append(f"record {r.i}: window {a}..{b} does not close: {got} written "
+                            f"+ {ref_v} refused + {lost_v} lost != {rec_v} received")
+        # 1.4.7-draft, head cross-check (PR #12): a checkpoint seals the head
+        # through `to`, so its declaration may cover exactly that span. The
+        # sealed head's ordinal must equal `to`, and the sealed entry hash
+        # must be the hash of the delivered entry at `to`. Otherwise a window
+        # could be declared over a span its own seal does not cover.
+        hnf, hhf = lo.get("head_n_field"), lo.get("head_hash_field")
+        if hnf:
+            hn = dig(r.obj, hnf)
+            if type(hn) is not int or hn != b:
+                problems.append(f"record {r.i}: the sealed head is n={hn!r}, but the "
+                                f"window it declares ends at {b}")
+        if hhf:
+            hh, at_to = dig(r.obj, hhf), by_ord.get(b)
+            if at_to is None:
+                problems.append(f"record {r.i}: entry {b}, the end of the declared window, "
+                                f"is not delivered, so the sealed head cannot be checked")
+            elif hh != at_to.hash:
+                problems.append(f"record {r.i}: the sealed head hash is not the hash of "
+                                f"entry {b}, the end of the declared window")
+        since = a
+        if rcf:
+            v = dig(r.obj, rcf)
+            if v is not None:
+                if type(v) is not int or not (a <= v <= b + 1):
+                    # reported once; the window itself still tiles, so the
+                    # problem is not echoed as a gap in the declared span
+                    problems.append(f"record {r.i}: refusals complete since {v!r} is not an "
+                                    f"integer in {a}..{b + 1}, the window it qualifies")
+                else:
+                    since = v
+        produced += rec_v
+        declared += ref_v + lost_v
+        windows.append((a, b, r.i, since))
+
+    if dup_ord:
+        problems.append(f"duplicate event ordinal(s): {sorted(set(dup_ord))[:5]}")
+    windows.sort()
+    expect = start
+    partial = None
+    for k, (a, b, at, since) in enumerate(windows):
+        if since != a:
+            if k == 0:
+                partial = (a, since)
+            else:
+                problems.append(f"record {at}: refusals complete since {since}, but only the "
+                                f"first window may start counting refusals after its own "
+                                f"start ({a})")
+        if a != expect:
+            problems.append(f"record {at}: window starts at {a}, expected {expect} "
+                            f"({'gap' if a > expect else 'overlap'} in the declared span)")
+        expect = max(expect, b + 1)
+    tail = sorted(o for o in by_ord if o >= expect)
+    covered = [o for o in by_ord if o < expect]
+    stray = sorted(set(covered) - set(range(start, expect)) & set(covered))
+    if stray:
+        problems.append(f"delivered ordinal(s) below the declared start: {stray[:5]}")
+    tail_note = ""
+    if tail:
+        want = list(range(expect, expect + len(tail)))
+        if tail != want:
+            gaps = sorted(set(range(tail[0], tail[-1] + 1)) - set(tail))[:5]
+            problems.append(f"undeclared tail {expect}.. has ordinal gap(s) {gaps}: "
+                            f"a loss no declaration covers")
+        else:
+            tail_note = (f"; {len(tail)} record(s) in the not-yet-declared tail "
+                         f"({expect}..{tail[-1]}), contiguous, awaiting the next "
+                         f"declaration -- a drop before ordinal assignment in this "
+                         f"span is not yet visible")
+
+    if n_decls == 0:
+        res.fail("VLC-L2-1", "no declaration records found")
+        res.fail("VLC-L2-2", "no declarations to examine")
+        res.fail("VLC-L2-5", "no completeness identity is computable")
+        return None
+    scope_note = ""
+    if partial:
+        a0, s0 = partial
+        scope_note = (f"; refusals in scope from ordinal {s0}: {a0}..{s0 - 1} make no refusal "
+                      f"claim, a boundary stated in the first declaration, not a loss")
+    res.ok("VLC-L2-1", f"produced = {produced} over {n_decls} window declaration(s)"
+           + (" (refusals in scope)" if ff else " (refusals out of scope by adapter)")
+           + scope_note)
+    if problems:
+        res.fail("VLC-L2-2", "; ".join(problems[:3]) +
+                 (f" (+{len(problems) - 3} more)" if len(problems) > 3 else ""))
+    else:
+        res.ok("VLC-L2-2", f"{n_decls} window declaration(s), each stating its interval "
+                           f"and counts")
+
+    outside = _hex_join_unbound_declaration(ad, lo)
+    if ad["integrity"]["mechanism"] == "none":
+        res.fail("VLC-L2-3", "no integrity binding, so declarations are removable")
+    elif outside:
+        # EXT-037: this used to pass. Each declaration record carried a hash,
+        # and that was the whole test; under sha256-hex-join the hash does not
+        # cover the counts unless they are read from the bound record.
+        res.fail("VLC-L2-3", outside)
+    else:
+        bound = all(r.hash for r in recs if r.cls == dc)
+        sig_problems = check_signature_hop(recs, ad, ctx) if ad.get("signatures") else []
+        if not bound:
+            res.fail("VLC-L2-3", "a window declaration carries no binding")
+        elif sig_problems:
+            # 1.4.7-draft: a declaration the producer did not sign is not the
+            # producer's declaration, however well it is chained
+            res.fail("VLC-L2-3", "signed declarations: " + "; ".join(sig_problems[:3]) +
+                     (f" (+{len(sig_problems) - 3} more)" if len(sig_problems) > 3 else ""))
+        elif ad.get("signatures"):
+            res.ok("VLC-L2-3", "every declaration is bound, and signed by a ledger key the "
+                               "pinned operator key named before it")
+        else:
+            res.ok("VLC-L2-3")
+
+    ob = lo.get("overflow_behaviour")
+    if ob in ("block", "drop_oldest", "drop_newest", "drop_counted"):
+        res.ok("VLC-L2-4", ob)
+    elif ob == "silent":
+        res.fail("VLC-L2-4", "producer cannot detect discard: L2 not claimable")
+    else:
+        res.fail("VLC-L2-4", "overflow behaviour not declared")
+
+    in_span = len(covered)
+    lhs = in_span + declared
+    if problems:
+        res.fail("VLC-L2-5", "identity not established: " + problems[0] +
+                 (f" (+{len(problems) - 1} more)" if len(problems) > 1 else ""))
+        res.fail("VLC-L2-6", "completeness not established")
+    elif lhs == produced:
+        res.ok("VLC-L2-5", f"{in_span} written + {declared} declared (refused+lost) "
+                           f"== {produced} received over the declared span" + scope_note
+                           + tail_note)
+        res.ok("VLC-L2-6")
+    else:
+        res.fail("VLC-L2-5", f"identity does not close: {in_span} + {declared} = {lhs} "
+                             f"!= {produced} received ({produced - lhs} unaccounted for)")
+        res.fail("VLC-L2-6", "log is NOT COMPLETE")
+    return {"produced": produced, "delivered": in_span, "declared_lost": declared}
+
+
 # LEVEL 2 -- loss accounting
 # ===========================================================================
 def check_l2(recs, ad, res, ctx):
@@ -971,6 +1770,9 @@ def check_l2(recs, ad, res, ctx):
     # used, so the arithmetic silently ran over every bound record.
     # Reported by pipavlo82, 2026-09-21.
     delivered = [r for r in recs if r.cls not in markers and r.cls not in non_event]
+
+    if mode == "windowed_declaration":
+        return check_l2_windowed(recs, ad, res, lo, delivered, ctx)
 
     # --- produced ---------------------------------------------------------
     # EXT-022. The produced count is the producer's independent figure, and the
@@ -1763,9 +2565,9 @@ def mutate(lines, how, ad):
 # ===========================================================================
 MECHANISMS = ("none", "sha256-chain-prefix", "sha256-chain-canonical", "sha256-prev-raw",
               "sha256-prev-field", "sha256-canonical-fields", "merkle-tlog", "sha256-hex-join",
-              "sha256-chain-jcs-nested")
+              "sha256-chain-jcs-nested", "sha256-prev-join-raw", "sha256-cbor-fields")
 ROOT_KINDS = ("zero", "constant", "field_of_first_record")
-LOSS_MODES = ("none", "declaration", "ordinal")
+LOSS_MODES = ("none", "declaration", "ordinal", "windowed_declaration")
 PRODUCED_KINDS = ("field_of_end_marker", "max_ordinal", "sum_of_end_marker_fields", "field_of_any")
 COVERAGE_MODES = ("none", "non_enumerable", "enumerated")
 POLICY_MODES = ("none", "observation_only", "chain_root", "per_record")
@@ -1839,6 +2641,26 @@ def validate_adapter(ad):
             except ValueError as e:
                 raise AdapterError(f"integrity.verifier_key: {e}")
     elif integ["mechanism"] != "none":
+        # EXT-035, 1.4.10-draft: integrity.ordinal, opt-in.
+        o = integ.get("ordinal")
+        if o is not None:
+            need(isinstance(o, dict) and isinstance(o.get("field"), str),
+                 "integrity.ordinal must be an object with a string 'field'")
+            need(isinstance(o.get("start", 1), int) and not isinstance(o.get("start", 1), bool),
+                 "integrity.ordinal.start must be a JSON integer")
+            need(o.get("end_marker_field") is None or isinstance(o.get("end_marker_field"), str),
+                 "integrity.ordinal.end_marker_field must be a string")
+            need(set(o) <= {"field", "start", "end_marker_field", "note"},
+                 f"integrity.ordinal has unknown key(s) {sorted(set(o) - {'field', 'start', 'end_marker_field', 'note'})}")
+            # An ordinal the hash does not cover can be rewritten without breaking
+            # a link, so walking it would report a sequence nothing binds.
+            if integ["mechanism"] in ("sha256-canonical-fields", "sha256-cbor-fields"):
+                need(o["field"] in (integ.get("hash_fields") or []),
+                     "integrity.ordinal.field must be one of integrity.hash_fields: an ordinal the "
+                     "hash does not cover is not bound by the chain")
+            need(integ["mechanism"] != "sha256-hex-join",
+                 "integrity.ordinal is not available under sha256-hex-join: the hash covers the "
+                 "content digest only, so no ordinal is bound by the chain")
         need(isinstance(integ.get("hash_field"), str), "integrity.hash_field (a string) is required")
         root = integ.get("root", {})
         need(isinstance(root, dict) and root.get("kind", "zero") in ROOT_KINDS,
@@ -1848,8 +2670,53 @@ def validate_adapter(ad):
             need(isinstance(v, str) and HEX64.match(v.lower()), "integrity.root.value must be 64 hex characters")
         if root.get("kind") == "field_of_first_record":
             need(isinstance(root.get("field"), str), "integrity.root.field (a string) is required")
-        if integ["mechanism"] in ("sha256-prev-field", "sha256-canonical-fields", "sha256-chain-jcs-nested"):
+        if integ["mechanism"] in ("sha256-prev-field", "sha256-canonical-fields", "sha256-chain-jcs-nested",
+                                  "sha256-cbor-fields"):
             need(isinstance(integ.get("prev_field"), str), "integrity.prev_field (a string) is required")
+        sc = (integ.get("end_marker") or {}).get("signed_checkpoint")
+        if sc is not None:
+            need(integ["mechanism"] == "sha256-cbor-fields",
+                 "end_marker.signed_checkpoint is defined for sha256-cbor-fields")
+            need(isinstance(sc, dict) and isinstance(sc.get("hash_fields"), list) and sc["hash_fields"]
+                 and all(isinstance(f, str) and f for f in sc["hash_fields"]),
+                 "end_marker.signed_checkpoint.hash_fields must be a non-empty list of field names")
+            need(isinstance(sc.get("cbor_types"), dict) and set(sc["cbor_types"]) == set(sc["hash_fields"])
+                 and all(t in CBOR_TYPES for t in sc["cbor_types"].values()),
+                 f"end_marker.signed_checkpoint.cbor_types must give one of {CBOR_TYPES} for each hash field")
+            need(isinstance(sc.get("signature_field"), str), "end_marker.signed_checkpoint.signature_field is required")
+            need(isinstance(sc.get("public_key"), str) and re.fullmatch(r"[0-9a-f]{64}", sc["public_key"]),
+                 "end_marker.signed_checkpoint.public_key must be 64 lower-case hex characters (Ed25519)")
+            need(isinstance(sc.get("constants", {}), dict) and set(sc.get("constants", {})) <= set(sc["hash_fields"]),
+                 "end_marker.signed_checkpoint.constants must name fields in hash_fields")
+            need(isinstance(sc.get("from_last_record", []), list)
+                 and set(sc.get("from_last_record", [])) <= set(sc["hash_fields"]),
+                 "end_marker.signed_checkpoint.from_last_record must name fields in hash_fields")
+            rf = sc.get("range_fields")
+            need(rf is None or (isinstance(rf, list) and len(rf) == 2 and all(isinstance(x, str) for x in rf)
+                                and isinstance((integ.get("ordinal") or {}).get("field"), str)),
+                 "end_marker.signed_checkpoint.range_fields must be [first, last] and needs integrity.ordinal")
+            need(sc.get("merkle_root_field") is None or (isinstance(sc["merkle_root_field"], str) and rf),
+                 "end_marker.signed_checkpoint.merkle_root_field needs range_fields")
+            need(integ["end_marker"].get("self_bound", True) is False,
+                 "a signed checkpoint is not a chain link: declare end_marker.self_bound false")
+            need(set(sc) <= {"hash_fields", "cbor_types", "signature_field", "public_key", "constants",
+                             "from_last_record", "range_fields", "merkle_root_field", "note"},
+                 "end_marker.signed_checkpoint has an unknown key")
+        if integ["mechanism"] == "sha256-cbor-fields":
+            hfs, ct = integ.get("hash_fields"), integ.get("cbor_types")
+            need(isinstance(hfs, list) and hfs and all(isinstance(f, str) and f for f in hfs),
+                 "integrity.hash_fields must be a non-empty list of field names (the CBOR array's order)")
+            need(isinstance(ct, dict) and isinstance(hfs, list) and set(ct) == set(hfs)
+                 and all(t in CBOR_TYPES for t in ct.values()),
+                 f"integrity.cbor_types must give exactly one of {CBOR_TYPES} for each of integrity.hash_fields")
+        if integ["mechanism"] == "sha256-prev-join-raw":
+            need(isinstance(integ.get("prev_field"), str), "integrity.prev_field (a string) is required")
+            sf = integ.get("seal_fields")
+            need(isinstance(sf, list) and sf and all(isinstance(x, str) and x.isascii() for x in sf),
+                 "integrity.seal_fields must be a non-empty list of ASCII field names")
+            need(not isinstance(sf, list) or integ.get("hash_field") in sf,
+                 "integrity.seal_fields must include integrity.hash_field (the hash is not under itself)")
+            need(isinstance(integ.get("separator", "|"), str), "integrity.separator must be a string")
         if integ["mechanism"] == "sha256-hex-join":
             need(isinstance(integ.get("content_field"), str), "integrity.content_field (a string) is required")
             need(isinstance(integ.get("separator", "|"), str), "integrity.separator must be a string")
@@ -1868,7 +2735,20 @@ def validate_adapter(ad):
     lo = ad.get("loss") or {}
     if lo:
         need(lo.get("mode", "declaration") in LOSS_MODES, f"unknown loss.mode {lo.get('mode')!r}")
-        if lo.get("mode", "declaration") != "none":
+        if lo.get("mode", "declaration") == "windowed_declaration":
+            # 1.4.6-draft: produced is the sum of the windows' received counts;
+            # there is no separate loss.produced block to validate
+            for k in ("declaration_class", "received_field", "lost_field",
+                      "event_ordinal_field"):
+                need(isinstance(lo.get(k), str), f"loss.{k} is required for windowed_declaration")
+            need(isinstance(lo.get("interval_fields"), list) and len(lo["interval_fields"]) == 2
+                 and all(isinstance(x, str) for x in lo["interval_fields"]),
+                 "loss.interval_fields must be [from_field, to_field]")
+            need(lo.get("refused_field") is None or isinstance(lo["refused_field"], str),
+                 "loss.refused_field must be a string when present")
+            need(type(lo.get("ordinal_start", 1)) is int,
+                 "loss.ordinal_start must be an integer")
+        elif lo.get("mode", "declaration") != "none":
             p = lo.get("produced")
             need(isinstance(p, dict) and p.get("kind") in PRODUCED_KINDS,
                  f"loss.produced.kind must be one of {PRODUCED_KINDS}")
@@ -1894,16 +2774,95 @@ def validate_adapter(ad):
             need(obj(po.get("replay")), "policy.replay must be an object")
     ind = ad.get("independence") or {}
     need(obj(ind.get("reconciliation")), "independence.reconciliation must be an object")
+    # 1.4.7-draft: record binding and the signed-declaration hop (PR #12)
+    rb = ad.get("record_binding")
+    need(obj(rb), "record_binding must be an object")
+    if rb:
+        # 1.4.13-draft (EXT-037): also under sha256-hex-join, where the hash
+        # covers one field only (content_field). The binding is sound there
+        # exactly when the digest IS that field: the chain covers the digest,
+        # the digest covers the bytes. Any other digest field would be a
+        # second, unhashed digest, and is refused.
+        need(integ["mechanism"] in ("sha256-canonical-fields", "sha256-hex-join"),
+             "record_binding is defined for sha256-canonical-fields (the hash must read named "
+             "fields, so the lifted @record is never an input to it) and for sha256-hex-join "
+             "(with the digest being the content field)")
+        for k in ("record_field", "digest_field"):
+            need(isinstance(rb.get(k), str) and rb[k], f"record_binding.{k} (a string) is required")
+        if integ["mechanism"] == "sha256-hex-join":
+            need(rb.get("digest_field") == integ.get("content_field"),
+                 "under sha256-hex-join record_binding.digest_field must be integrity.content_field: "
+                 "it is the only field the hash covers, so a digest anywhere else is unbound")
+        need(rb.get("primitive", "SHA-256") == "SHA-256", "record_binding.primitive must be SHA-256")
+        need(rb.get("unbound_class_field") is None or isinstance(rb["unbound_class_field"], str),
+             "record_binding.unbound_class_field must be a string when present")
+        need(rb.get("non_object", "refuse") in ("refuse", "bind_only"),
+             "record_binding.non_object must be 'refuse' or 'bind_only'")
+        need(RECORD_KEY not in (integ.get("hash_fields") or []),
+             f"{RECORD_KEY} is the lifted record, not a hashed field")
+    sg = ad.get("signatures")
+    need(obj(sg), "signatures must be an object")
+    if sg:
+        need(sg.get("mode") == "key_statement_hop", "signatures.mode must be key_statement_hop")
+        need(bool(rb), "signatures needs record_binding: the signature is over the bound record bytes")
+        for k in ("sig_field", "statement_class", "statement_operator_key_id_field",
+                  "statement_key_field", "signer_key_id_field"):
+            need(isinstance(sg.get(k), str) and sg[k], f"signatures.{k} (a string) is required")
+        need(isinstance(sg.get("signed_classes"), list) and sg["signed_classes"]
+             and all(isinstance(x, str) for x in sg["signed_classes"]),
+             "signatures.signed_classes must be a non-empty list of strings")
+    lo2 = ad.get("loss") or {}
+    for k in ("head_n_field", "head_hash_field", "refused_complete_since_field"):
+        need(lo2.get(k) is None or (isinstance(lo2[k], str) and lo2.get("mode") == "windowed_declaration"),
+             f"loss.{k} is a string, for windowed_declaration only")
+    need(lo2.get("refused_complete_since_field") is None or isinstance(lo2.get("refused_field"), str),
+         "loss.refused_complete_since_field qualifies refused_field, which must be declared")
 
 
 # ===========================================================================
 # the programmatic entry point
 # ===========================================================================
-def _check(log_path, ad, adapter_sha256, expect_root=None, expect_head=None, mutation=None):
-    for name, v in (("expect_root", expect_root), ("expect_head", expect_head)):
+def _parse_prefix_head(v):
+    """HEX[@N] -> (hex, n or None). HEX#K is split off first by _parse_prefix_entry."""
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise UsageError("expect_prefix_head must be HEX, HEX@N or HEX#K")
+    v = v.partition("#")[0]
+    hx, sep, n = v.partition("@")
+    if not HEX64.match(hx.lower()):
+        raise UsageError("expect_prefix_head: the value must be 64 hex characters")
+    if not sep:
+        return (hx.lower(), None)
+    if not n.isascii() or not n.isdigit() or int(n) < 1:
+        raise UsageError("expect_prefix_head: the length after @ must be a positive integer")
+    return (hx.lower(), int(n))
+
+
+def _parse_prefix_entry(v, entry_field):
+    """HEX#K -> K (1.4.16-draft); None for the other forms."""
+    if entry_field is not None and not (isinstance(entry_field, str) and entry_field):
+        raise UsageError("entry_field must be a field name")
+    if not isinstance(v, str) or "#" not in v:
+        if entry_field is not None:
+            raise UsageError("--entry-field is only for --expect-prefix-head HEX#K")
+        return None
+    hx, _, k = v.partition("#")
+    if "@" in v:
+        raise UsageError("expect_prefix_head: give a length (HEX@N) or an entry number (HEX#K), not both")
+    if not k.isascii() or not k.isdigit():
+        raise UsageError("expect_prefix_head: the entry number after # must be a non-negative integer")
+    return int(k)
+
+
+def _check(log_path, ad, adapter_sha256, expect_root=None, expect_head=None, mutation=None,
+           operator_key=None, expect_prefix_head=None, entry_field=None):
+    for name, v in (("expect_root", expect_root), ("expect_head", expect_head),
+                    ("operator_key", operator_key)):
         if v is not None and not (isinstance(v, str) and HEX64.match(v.lower())):
             raise UsageError(f"{name} must be 64 hex characters")
-    ctx = Ctx(expect_root, expect_head)
+    ctx = Ctx(expect_root, expect_head, operator_key, _parse_prefix_head(expect_prefix_head),
+              _parse_prefix_entry(expect_prefix_head, entry_field), entry_field)
     path, tmpdir = log_path, None
     if mutation:
         try:
@@ -1954,7 +2913,14 @@ def _check(log_path, ad, adapter_sha256, expect_root=None, expect_head=None, mut
         "attested_level": lv,
         "attested_requirements_with_evidence": cited,
         "attested_requirements_total": n_attested,
-        "anchors": {"root": ctx.expect_root, "head": ctx.expect_head},
+        "anchors": {"root": ctx.expect_root, "head": ctx.expect_head,
+                    # present only when the option was used, so no existing report gains a key
+                    **({"prefix_head": ctx.prefix_result or {"value": ctx.expect_prefix[0],
+                                                             "requested_n": ctx.expect_prefix[1],
+                                                             "matched_at": None,
+                                                             **({"requested_entry": ctx.prefix_entry}
+                                                                if ctx.prefix_entry is not None else {})}}
+                       if ctx.expect_prefix else {})},
         **({"checkpoint_signature": ctx.signature} if ctx.signature is not None else {}),
         "head": head,
         "requirements": {
@@ -1966,7 +2932,8 @@ def _check(log_path, ad, adapter_sha256, expect_root=None, expect_head=None, mut
     }
 
 
-def check(log_path, adapter_path, expect_root=None, expect_head=None):
+def check(log_path, adapter_path, expect_root=None, expect_head=None, operator_key=None,
+          expect_prefix_head=None, entry_field=None):
     """Score one JSONL log against one adapter and return the report.
 
     The return value is exactly the object `conformance.py --json` prints:
@@ -1986,9 +2953,15 @@ def check(log_path, adapter_path, expect_root=None, expect_head=None):
     adapter, and UsageError (a ValueError) for a log file that cannot be opened
     or an anchor that is not 64 hex characters. Standard library only; no
     global state, so it may be called repeatedly in one process.
+
+    operator_key (1.4.7-draft): the operator's Ed25519 public key, 64 hex,
+    obtained out of band. Needed only by adapters that declare
+    signatures.mode "key_statement_hop"; without it their declarations cannot
+    be shown to be the producer's, and VLC-L2-3 fails saying so.
     """
     ad, digest = load_adapter(adapter_path)
-    return _check(log_path, ad, digest, expect_root, expect_head)
+    return _check(log_path, ad, digest, expect_root, expect_head, operator_key=operator_key,
+                  expect_prefix_head=expect_prefix_head, entry_field=entry_field)
 
 
 def render_text(rep, ad):
@@ -2053,13 +3026,30 @@ def main(argv=None):
                     "(under merkle-tlog, the tree root of the held checkpoint); "
                     "VLC-L1-1 fails if the recomputed head differs (detects a rewritten, re-sealed log); "
                     "also anchors the tail when the end marker is not bound by the chain (VLC-L1-3)")
+    ap.add_argument("--entry-field", metavar="FIELD",
+                    help="with --expect-prefix-head HEX#K: the record field the entry number K is read from "
+                    "(1.4.16-draft). Not needed where the adapter declares integrity.ordinal. A field the "
+                    "hash does not cover only locates the record; the report says so")
+    ap.add_argument("--expect-prefix-head", metavar="HEX[@N|#K]",
+                    help="a head held independently of the log when it was SHORTER (hash-chain mechanisms; "
+                    "1.4.12-draft). With @N the running head after exactly N records must equal HEX, or, where "
+                    "the adapter's end marker is bound by the chain, the end marker as it stood after N records; "
+                    "without @N some prefix must produce it. Anchors records 1..N only: later records stay "
+                    "chain-consistent and no more, and the report says so. "
+                    "With #K (1.4.16-draft) the value was held at ENTRY NUMBER K, not at a count of records; "
+                    "see --entry-field")
+    ap.add_argument("--operator-key", help="the operator's Ed25519 public key (64 hex), obtained "
+                    "independently of the log; adapters declaring signatures.mode key_statement_hop "
+                    "verify the key-statement hop under it (1.4.7-draft)")
     ap.add_argument("--mutate", help="apply an Annex A mutation before checking")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
 
     try:
         ad, digest = load_adapter(a.adapter)
-        rep = _check(a.log, ad, digest, a.expect_root, a.expect_head, a.mutate)
+        rep = _check(a.log, ad, digest, a.expect_root, a.expect_head, a.mutate,
+                     operator_key=a.operator_key, expect_prefix_head=a.expect_prefix_head,
+                     entry_field=a.entry_field)
     except (AdapterError, UsageError) as e:
         kind = "adapter" if isinstance(e, AdapterError) else "usage"
         print(f"conformance.py: {kind} error: {e}", file=sys.stderr)

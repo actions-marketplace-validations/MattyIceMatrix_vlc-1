@@ -105,7 +105,7 @@ export async function recHash(prevHex, r, ad) {
     // An object key above the BMP: this port could grade it exactly, but the
     // reference checker's guarded subset refuses it, and parity with the
     // reference outranks capability -- both graders must say the same thing.
-    if (!r.hash || hasFloat(r.obj) || hasAstralKey(r.obj)) return null;
+    if (!r.hash || hasFloat(r.obj) || hasFloatSyntax(r.raw) || hasAstralKey(r.obj)) return null;
     const clone = JSON.parse(JSON.stringify(r.obj));
     dropPath(clone, hf);
     return sha256Hex(canonJcs(clone));
@@ -140,6 +140,17 @@ function hasAstralKey(x) {
     if (hasAstralKey(x[k])) return true;
   }
   return false;
+}
+
+// Float SYNTAX in the raw line. JSON.parse erases it: "-0.0" parses to -0
+// (Number.isInteger(-0) is true) and "1.0" parses to 1, so a post-parse check
+// cannot see them -- but the reference checker (Python) types both as float
+// and refuses the record as unrecomputable. Same raw-text approach as the
+// big-integer scan in the loader; a lookalike inside a string value can only
+// false-positive toward "unrecomputable", never toward a wrong grade.
+// Found by tools/fuzz_differential_jcs.py case 53 (-0.0), 2026-11-27.
+function hasFloatSyntax(raw) {
+  return /(?<=[\s{\[,:])-?\d+(?:\.\d+(?:[eE][-+]?\d+)?|[eE][-+]?\d+)(?=[\s,}\]]|$)/.test(raw);
 }
 
 function hasFloat(x) {
@@ -237,8 +248,24 @@ export async function check(journalText, ad) {
     // or reordering records leaves every hash valid.
     const linkField = ad.integrity.mechanism === "sha256-chain-jcs-nested"
       ? ad.integrity.prev_field : null;
+    // EXT-035, as in the reference (1.4.10-draft): integrity.ordinal, opt-in.
+    // Ported here in 1.4.11-draft because a served adapter (observer) now
+    // declares it. A gap or a repeat in the declared ordinal fails VLC-L1-1;
+    // a removal with the survivors renumbered leaves no gap and passes, here
+    // exactly as in the reference.
+    const ordn = ad.integrity.ordinal ?? null;
+    let wantOrd = ordn ? (ordn.start ?? 1) : null;
     for (let i = start; i < stop; i++) {
       const r = recs[i];
+      if (ordn) {
+        const got = dig(r.obj, ordn.field);
+        if (typeof got !== "number" || !Number.isInteger(got) || got !== wantOrd) {
+          fail("VLC-L1-1", `record ${i} carries ${ordn.field} ${JSON.stringify(got ?? null)} where ${wantOrd} is expected: the declared ordinal does not run without a gap or a repeat`);
+          fail("VLC-L1-3", `not evaluated: the declared ordinal is broken at record ${i}, before the end marker could be checked`);
+          l1Done = true; break;
+        }
+        wantOrd += 1;
+      }
       if (linkField != null && String(dig(r.obj, linkField) ?? "") !== prev) {
         fail("VLC-L1-1", `record ${i} does not link to its predecessor`);
         fail("VLC-L1-3", `not evaluated: the chain binding is broken at record ${i}, before the end marker could be checked`);

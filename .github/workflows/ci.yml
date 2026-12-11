@@ -50,6 +50,7 @@ jobs:
                    nvidia-openshell-live:openshell-live-full:0:0 \
                    nvidia-openshell-live:openshell-live-scrubbed:0:0 \
                    agentgateway-live:agentgateway-live-full:0:0 agentgateway-live:agentgateway-live-scrubbed:0:0 \
+                   agentgateway-live:agentgateway-1.8.1-live-full:0:0 agentgateway-live:agentgateway-1.8.1-live-scrubbed:0:0 \
                    docker-mcp-live:docker-mcp-live-full:0:0 docker-mcp-live:docker-mcp-live-scrubbed:0:0 \
                    contextforge-live:contextforge-live-full:0:0 contextforge-live:contextforge-live-scrubbed:0:0 \
                    lasso-live:lasso-live-full:0:0 lasso-live:lasso-live-scrubbed:0:0 \
@@ -57,10 +58,14 @@ jobs:
                    openai-agents-live:openai-agents-live-full:0:0 \
                    openai-agents-live:openai-agents-live-scrubbed:0:0 \
                    openai-agents-live:openai-agents-live-overflow:0:0 \
+                   claude-agent-sdk-live:claude-agent-sdk-live-full:0:0 \
+                   claude-agent-sdk-live:claude-agent-sdk-live-scrubbed:0:0 \
                    otel-genai-live:otel-genai-live-full:0:0 otel-genai-live:otel-genai-live-scrubbed:0:0 \
                    falco-live:falco-live-full:0:0 falco-live:falco-live-scrubbed:0:0 \
                    falco-live:falco-live-default:0:0 \
                    tessera-live:tessera-live-full:1:1 tessera-live:tessera-live-scrubbed:0:0 \
+                   metamorphic-log-live:metamorphic-log-live-full:1:1 \
+                   metamorphic-log-live:metamorphic-log-live-scrubbed:0:0 \
                    invinoveritas-ledger-live:invinoveritas-ledger-live-full:0:0 \
                    invinoveritas-ledger-live:invinoveritas-ledger-live-truncated:0:0; do
             IFS=: read -r n f ws wa <<< "$a"
@@ -117,7 +122,7 @@ jobs:
           # left this list in 1.4.3-draft: its scrubbed file now scores lower; below.)
           for g in openshell-live:nvidia-openshell-live agentgateway-live docker-mcp-live \
                    contextforge-live lasso-live bifrost-live openai-agents-live otel-genai-live \
-                   falco-live; do
+                   falco-live claude-agent-sdk-live agentgateway-1.8.1-live:agentgateway-live; do
             IFS=: read -r f n <<< "$g"; n=${n:-$f}
             r() { python3 conformance.py --log "examples/third-party/$f-$1.jsonl" --adapter "adapters/$n.json" --json \
                   | python3 -c "import json,sys;r=json.load(sys.stdin);print(sorted((k,v['status']) for k,v in r['requirements'].items()))"; }
@@ -165,6 +170,38 @@ jobs:
           if python3 $t/verify_tlog.py jsonl examples/third-party/tessera-live-scrubbed.jsonl $t/log.vkey > /dev/null; then
             echo "FAIL  tessera-live: scrubbed JSONL verified"; bad=1
           else echo "ok    tessera-live: scrubbed JSONL rejected outside the checker"; fi
+          # metamorphic-log (Rust, dual-line signed checkpoints), captured 2026-12-05: the
+          # second tile log under merkle-tlog, and the first the mechanism was not written
+          # from. Same assertions as Tessera, with the same converter and verifier.
+          m=examples/third-party/metamorphic-log-live
+          mlv() { python3 conformance.py --log "$m-$1.jsonl" --adapter adapters/metamorphic-log-live.json --json \
+                  | python3 -c "import json,sys;r=json.load(sys.stdin);print(r['structural_level'],r['requirements']['VLC-L1-1']['status'])"; }
+          full=$(mlv full); scr=$(mlv scrubbed)
+          if [ "${scr%% *}" -lt "${full%% *}" ] && [ "${scr#* }" = FAIL ] && [ "${full#* }" = PASS ]; then
+            echo "ok    metamorphic-log-live: scrubbed (L${scr%% *}, VLC-L1-1 FAIL) scores lower than full (L${full%% *})"
+          else echo "FAIL  metamorphic-log-live: scrubbed '$scr' does not score lower than full '$full'"; bad=1; fi
+          MR1=9332e48f3728bebcf97c0b1ab104dabf50fa19dc77d98ea6309fc5398ac5e0b5
+          MH6=30164f622f45a2fc5792dc92a2b58244d89f038dde1f54fa9abc323a1018740a
+          if python3 conformance.py --log $m-full.jsonl --adapter adapters/metamorphic-log-live.json \
+               --expect-root $MR1 --expect-head $MH6 --expect-structural 1 > /dev/null \
+             && ! python3 conformance.py --log $m-full.jsonl --adapter adapters/metamorphic-log-live.json \
+               --expect-head $MR1 --expect-structural 1 > /dev/null 2>&1; then
+            echo "ok    metamorphic-log-live: held checkpoints (size 3 as root, size 6 as head) anchor it; size 3 as head refused"
+          else echo "FAIL  metamorphic-log-live: held-checkpoint anchoring"; bad=1; fi
+          if python3 $t/verify_tlog.py log $m/log $m/log.vkey $m/checkpoint.round1 > /dev/null \
+             && python3 $t/verify_tlog.py jsonl $m-full.jsonl $m/log.vkey > /dev/null \
+             && python3 $m/replay_proofs.py > /dev/null \
+             && ! python3 $t/verify_tlog.py jsonl $m-scrubbed.jsonl $m/log.vkey > /dev/null; then
+            echo "ok    metamorphic-log-live: log, proofs and full JSONL verify outside the checker and the library; scrubbed rejected"
+          else echo "FAIL  metamorphic-log-live: verification outside the checker"; bad=1; fi
+          # tegmentum/secure-log (Rust, CBOR-hashed entries, signed checkpoints), captured
+          # 2026-12-06 under sha256-cbor-fields (1.4.14-draft). The level assertions are in
+          # selftest.sh; here, the checks that run outside the checker.
+          s=examples/third-party/secure-log-live
+          if python3 examples/cbor_fields_cases.py > /dev/null && python3 $s/checkpoint_cases.py > /dev/null \
+             && python3 $s/verify_seclog.py > /dev/null; then
+            echo "ok    secure-log-live: mechanism cases pass; entries, roots, checkpoints and signatures verify outside the checker"
+          else echo "FAIL  secure-log-live: mechanism cases or verify_seclog.py"; bad=1; fi
           # The invinoveritas ledger chain (head = sha256(content_hash|prev_head)) is also
           # checked outside conformance.py, which recomputes it (sha256-hex-join) but does not
           # verify the head event's signature: the full file verifies against its signed

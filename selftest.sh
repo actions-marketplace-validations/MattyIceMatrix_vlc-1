@@ -1206,6 +1206,49 @@ grep -q '^DONE|' "$U20F" || bad "section block U20 did not run to completion"
 while IFS='|' read -r V M; do case "$V" in DONE) ;; OK) ok "$M" ;; *) bad "$M" ;; esac; done < "$U20F"; rm -f "$U20F"
 
 hr
+echo "21. RECORD BINDING, SIGNED DECLARATIONS, HEAD CROSS-CHECK -- an operator's real export shape (1.4.7-draft, EXT-033; non-object records 1.4.8-draft, EXT-034)"
+# The JIDEC operator's fourteen synthetic trails, byte for byte, graded by
+# vlc-1's own code (their builder and verifier are kept, never run here).
+R21=$(python3 examples/third-party/jidec-l2-real-shape-synthetic/check_real_shape.py 2>&1 | tr -d '\r') || true
+case "$R21" in
+  "all "*" assertions hold"*) ok "$R21" ;;
+  *) bad "jidec-l2-real-shape-synthetic: $R21" ;;
+esac
+
+# 1.4.13-draft, EXT-037: record binding under sha256-hex-join, and VLC-L2-3
+# earning its pass there. Synthetic, in the invinoveritas ledger's chain shape;
+# ten cases, each asserted by the script.
+R21B=$(python3 examples/third-party/invinoveritas-l2-record-bound-synthetic/build_and_check.py 2>&1 | tr -d '\r' | tail -1) || true
+case "$R21B" in
+  "all ten verdicts as expected") ok "record binding under sha256-hex-join: honest L2, undercount, hidden drop, tail gap, edited bytes, counts on the line, line numbers changed, no bytes, counts read from the line (EXT-037)" ;;
+  *) bad "invinoveritas-l2-record-bound-synthetic: $R21B" ;;
+esac
+python3 - <<'PYX' && ok "record_binding under sha256-hex-join is refused unless the digest is the content field" || bad "a record binding with an unhashed digest was accepted under sha256-hex-join"
+import json, sys, tempfile, os
+sys.path.insert(0, ".")
+from conformance import check
+ad = json.load(open("adapters/invinoveritas-ledger-l2.json"))
+ad["record_binding"]["digest_field"] = "some_other_digest"
+p = os.path.join(tempfile.mkdtemp(), "a.json"); json.dump(ad, open(p, "w"))
+try:
+    check("examples/third-party/invinoveritas-l2-record-bound-synthetic/trail.jsonl", p)
+except Exception as e:
+    sys.exit(0 if "content_field" in str(e) else 1)
+sys.exit(1)
+PYX
+
+hr
+echo "22. TAMPER CAMPAIGN -- every systematic edit, with and without the held head (tools/tamper_campaign.py)"
+# Delete / swap / duplicate / edit / truncate every record, and the same resealed with this checker's own
+# recipe, on the plain L2 example and the signed JIDEC-shape trail. Anchored: every content change must
+# fail. Log-alone: only resealed rewrites may pass (SPEC 4). A harmless key reorder must keep its level.
+R22=$(python3 tools/tamper_campaign.py 2>&1 | tr -d '\r') || true
+case "$R22" in
+  *"TAMPER CAMPAIGN PASS"*) ok "$(printf '%s' "$R22" | grep -E '^(plain|signed)' | tr '\n' ' ')" ;;
+  *) bad "tamper campaign: $(printf '%s' "$R22" | tail -5 | tr '\n' ' ')" ;;
+esac
+
+hr
 # ---------------------------------------------------------------------------
 # The README's published counts must match the repository.
 #
@@ -1240,6 +1283,217 @@ if [ "$CORR_SEQ" = "$CORR_WANT" ]; then
 else
   bad "corrigenda numbering is $CORR_SEQ, expected $CORR_WANT"
 fi
+
+hr; echo "ORDINAL WALK (1.4.10-draft, EXT-035) -- opt-in, and honest about its limit"
+OW=examples/third-party/ordinal-walk
+JB=examples/third-party/jidec-ledger-chained-n65.jsonl
+JA=adapters/jidec-ledger-chained.json
+JO=adapters/jidec-ledger-chained-ordinal.json
+JH=$(python3 -c "import json;print([json.loads(l) for l in open('$JB')][-1]['entry_sha256'])")
+if python3 -I -B $OW/make_cases.py --check >/dev/null; then ok "ordinal-walk cases rebuild byte for byte"; else bad "ordinal-walk cases differ from what make_cases.py builds"; fi
+[ "$(slevel $JB $JO)" = "1" ] && ok "honest ledger, ordinal declared: structural L1" || bad "honest ledger under the ordinal adapter is not L1"
+[ "$(req $OW/without-40.jsonl $JO VLC-L1-1)" = "FAIL" ] && ok "record removed, numbering kept: VLC-L1-1 fails" || bad "a removed record passed the ordinal walk"
+[ "$(req $OW/repeated-40.jsonl $JO VLC-L1-1)" = "FAIL" ] && ok "record delivered twice: VLC-L1-1 fails" || bad "a repeated record passed the ordinal walk"
+# Opt-in means opt-in: the adapter that does not declare an ordinal grades as it always did.
+for f in without-40 repeated-40; do
+  [ "$(slevel $OW/$f.jsonl $JA)" = "1" ] && ok "$f, no ordinal declared: L1 as before (no existing result moves)" || bad "$f moved under the unchanged adapter"
+done
+# The limit, asserted so nobody removes the sentence that states it.
+[ "$(slevel $OW/renumbered-64.jsonl $JO)" = "1" ] && ok "record removed AND survivors renumbered: passes the walk (the stated limit)" || bad "renumbered removal no longer passes: update SPEC 4.1 and the report text"
+RN=$($C --log $OW/renumbered-64.jsonl --adapter $JO --expect-head "$JH" --json 2>/dev/null | python3 -c "import json,sys;print(json.load(sys.stdin)['requirements']['VLC-L1-1']['status'])")
+[ "$RN" = "FAIL" ] && ok "the same file against the genuine held head: VLC-L1-1 fails" || bad "renumbered removal passed against the genuine head"
+HN=$($C --log $JB --adapter $JO --expect-head "$JH" --json 2>/dev/null | python3 -c "import json,sys;print(json.load(sys.stdin)['requirements']['VLC-L1-1']['status'])")
+[ "$HN" = "PASS" ] && ok "honest ledger against its own held head: passes" || bad "honest ledger failed against its own head"
+$C --log $JB --adapter $JO 2>/dev/null | grep -q "detectable only against a head held from after it" && ok "the report states what the walk cannot see" || bad "the report no longer states the ordinal walk's limit"
+# An ordinal the hash does not cover is refused at the adapter, not walked.
+python3 - <<'PYO' && ok "ordinal outside hash_fields is refused as an adapter error" || bad "an unbound ordinal was accepted"
+import json, sys, conformance as c
+a = json.load(open("adapters/jidec-ledger-chained-ordinal.json"))
+a["integrity"]["ordinal"]["field"] = "created_at_ms"
+try:
+    c.validate_adapter(a); sys.exit(1)
+except c.AdapterError:
+    sys.exit(0)
+PYO
+
+hr; echo "REFERENCE JOURNALS, NUMBERED (1.4.11-draft, EXT-035 closed in the sensor)"
+RI=examples/reference-impl
+for j in kernel-witness-L5 kernel-witness-with-loss-L5 kernel-witness-honest-session kernel-witness-spoofed-session; do
+  if [ "$(slevel $RI/$j.jsonl adapters/observer.json)" = "4" ] && [ "$(level $RI/$j.jsonl adapters/observer.json)" = "5" ]; then
+    ok "$j, numbered re-capture: structural L4, attested L5 with the ordinal declared"
+  else bad "$j numbered re-capture is not L4 / L5 under observer.json"; fi
+  if [ "$(slevel $RI/pre-EXT-035/$j.jsonl adapters/observer-unnumbered.json)" = "4" ] && [ "$(level $RI/pre-EXT-035/$j.jsonl adapters/observer-unnumbered.json)" = "5" ]; then
+    ok "$j, pre-EXT-035 capture: still L4 / L5 under observer-unnumbered (published result does not move)"
+  else bad "$j pre-EXT-035 capture moved under observer-unnumbered"; fi
+done
+python3 - <<'PYR' && ok "a record removed with chain and HEAD re-derived: L0 on the numbered capture, L4 on the unnumbered one, and a renumbered removal still passes" || bad "the removed-record controls on the reference journals do not hold"
+import hashlib, json, os, subprocess, sys, tempfile
+def grade(path, adapter):
+    r = subprocess.run([sys.executable, "./conformance.py", "--log", path, "--adapter", adapter, "--json"],
+                       capture_output=True, text=True)
+    return json.loads(r.stdout)["structural_level"]
+def cut(src, renumber):
+    lines = [l.rstrip("\n") for l in open(src) if l.strip()]
+    split = lambda l: l[:l.rindex(',"h":"')]
+    body = [split(l) for l in lines[1:-1]]
+    gone = json.loads(body[20] + "}")
+    assert "path" in gone, "pick an event record"
+    del body[20]
+    head = bytes.fromhex(json.loads(lines[0])["h"]); out = [lines[0]]
+    for i, t in enumerate(body, 1):
+        if renumber and ',"seq":' in t:
+            t = t[:t.rindex(',"seq":')] + ',"seq":%d' % i
+        head = hashlib.sha256(head + t.encode()).digest(); out.append(t + ',"h":"%s"}' % head.hex())
+    tail = json.loads(lines[-1])
+    hrec = ('{"class":"HEAD","records":%d,"gaps":%d,"epochs":%d,"chained":%d,"head":"%s"'
+            % (tail["records"] - 1, tail["gaps"], tail["epochs"], len(body), head.hex()))
+    out.append(hrec + ',"h":"%s"}' % hashlib.sha256(head + hrec.encode()).hexdigest())
+    fd, p = tempfile.mkstemp(suffix=".jsonl"); os.close(fd); open(p, "w").write("\n".join(out) + "\n"); return p
+N, O = "examples/reference-impl/kernel-witness-L5.jsonl", "examples/reference-impl/pre-EXT-035/kernel-witness-L5.jsonl"
+a, b, c = cut(N, False), cut(O, False), cut(N, True)
+res = (grade(a, "adapters/observer.json"), grade(b, "adapters/observer-unnumbered.json"), grade(c, "adapters/observer.json"))
+for p in (a, b, c): os.unlink(p)
+sys.exit(0 if res == (0, 4, 4) else 1)
+PYR
+
+hr; echo "A HEAD HELD AT AN ENTRY NUMBER (1.4.16-draft) -- --expect-prefix-head HEX#K"
+IV=examples/third-party/invinoveritas-ledger-chained-held-281
+IH=1659a3bdc027ac296c86d3aeed638371fe9c5de5639a49552aa1f626a7e7ad8c
+if python3 examples/prefix_entry_cases.py >/dev/null 2>&1; then ok "all 19 cases: HEX#K over both contributed fixture sets (located record, ranges, failures in entry numbers, relabelling cannot forge a match, usage errors)"; else bad "examples/prefix_entry_cases.py has a failing case"; fi
+if $C --log $IV/export-303.jsonl --adapter adapters/invinoveritas-ledger-live.json --expect-prefix-head "$IH#281" --entry-field entry 2>/dev/null | grep "VLC-L1-1" | grep -q "placed by entry number 281"; then ok "entry 281 of a chain starting at 40, named as an entry: passes and says how it was placed"; else bad "HEX#281 did not pass on the reverse-direction export"; fi
+if $C --log $IV/export-303.jsonl --adapter adapters/invinoveritas-ledger-live.json --expect-prefix-head "$IH@281" 2>/dev/null | grep "VLC-L1-1" | grep -q "running head at length 242, not 281"; then ok "the length form is unchanged: @281 still fails and names length 242"; else bad "the length form changed"; fi
+
+hr; echo "REFERENCE JOURNALS FROM A HOSTED RUNNER (2026-12-06); THE HAND CAPTURES KEPT"
+python3 - <<'PYH' && ok "the six reference files are the ones the hosted runner hashed (SHA256SUMS-2026-12-06)" || bad "a reference journal differs from the hosted runner's capture"
+import hashlib, sys
+d = "examples/reference-impl/"
+rows = [l.split() for l in open(d + "SHA256SUMS-2026-12-06") if l.strip()]
+sys.exit(0 if len(rows) == 6 and all(hashlib.sha256(open(d + n, "rb").read()).hexdigest() == h for h, n in rows) else 1)
+PYH
+for j in kernel-witness-L5 kernel-witness-with-loss-L5 kernel-witness-honest-session kernel-witness-spoofed-session; do
+  if [ "$(slevel $RI/hand-capture-2026-12-03/$j.jsonl adapters/observer.json)" = "4" ] && [ "$(level $RI/hand-capture-2026-12-03/$j.jsonl adapters/observer.json)" = "5" ]; then
+    ok "$j, hand capture of 2026-12-03: still L4 / L5 (published result does not move)"
+  else bad "$j hand capture moved"; fi
+done
+python3 - <<'PYL' && ok "the loss capture declares its loss in-chain: 3,370 events delivered, 11,579 declared lost across 335 GAP records" || bad "the loss capture's counts are not the stated ones"
+import json, sys
+r = [json.loads(l) for l in open("examples/reference-impl/kernel-witness-with-loss-L5.jsonl") if l.strip()]
+gaps = [x for x in r if x.get("class") == "GAP"]
+sys.exit(0 if (sum(1 for x in r if "path" in x), sum(int(x["lost"]) for x in gaps), len(gaps)) == (3370, 11579, 335) else 1)
+PYL
+
+hr; echo "A HEAD HELD AT AN EARLIER LENGTH (1.4.12-draft, issue 37) -- --expect-prefix-head"
+python3 - <<'PYP' && ok "all 13 contributed cases under both JIDEC adapters: verdict, matched length and the anchored / chain-consistent-only ranges" || bad "the --expect-prefix-head cases in examples/third-party/jidec-ledger-chained-held-n417 do not hold"
+import json, subprocess, sys
+D = "examples/third-party/jidec-ledger-chained-held-n417/"
+cases = json.load(open(D + "EXPECTED.json"))["cases"]
+assert len(cases) == 13
+bad = 0
+for ad in ("adapters/jidec-ledger-chained-ordinal.json", "adapters/jidec-ledger-chained.json"):
+    for c in cases:
+        r = subprocess.run([sys.executable, "./conformance.py", "--log", D + c["export"], "--adapter", ad,
+                            "--expect-prefix-head", c["arg"], "--json"], capture_output=True, text=True)
+        d = json.loads(r.stdout)
+        got = "pass" if d["requirements"]["VLC-L1-1"]["status"] == "PASS" else "fail"
+        # F8 is the removal that keeps its numbering: only an adapter that declares the ordinal fails it
+        want = "pass" if (c["id"] == "F8" and "ordinal" not in ad) else c["expect"]
+        pr = d["anchors"]["prefix_head"]
+        if got != want:
+            bad += 1
+        elif got == "pass" and "matched_at" in c and (pr["matched_at"], pr["anchored_by_held_value"], pr["chain_consistent_only"]) != \
+                (c["matched_at"], c["anchored_by_held_value"], c["chain_consistent_only"]):
+            bad += 1
+        elif got == "fail" and pr.get("matched_at") is not None and c["id"] != "F8":
+            bad += 1
+sys.exit(1 if bad else 0)
+PYP
+python3 - <<'PYV' && ok "all 9 cases of the other direction (invinoveritas against its head held by JIDEC, PR 39): verdict, matched length, ranges and failure sentence" || bad "the --expect-prefix-head cases in examples/third-party/invinoveritas-ledger-chained-held-281 do not hold"
+import json, subprocess, sys
+D = "examples/third-party/invinoveritas-ledger-chained-held-281/"
+cases = json.load(open(D + "EXPECTED.json"))["cases"]
+assert len(cases) == 9
+bad = 0
+for c in cases:
+    r = subprocess.run([sys.executable, "./conformance.py", "--log", D + c["export"], "--adapter",
+                        "adapters/invinoveritas-ledger-live.json", "--expect-prefix-head", c["arg"], "--json"],
+                       capture_output=True, text=True)
+    d = json.loads(r.stdout)
+    q = d["requirements"]["VLC-L1-1"]
+    got = "pass" if q["status"] == "PASS" else "fail"
+    pr = d["anchors"]["prefix_head"]
+    if got != c["expect"]:
+        bad += 1
+    elif got == "pass" and (pr["matched_at"], pr["anchored_by_held_value"], pr["chain_consistent_only"]) != \
+            (c["matched_at"], c["anchored_by_held_value"], c["chain_consistent_only"]):
+        bad += 1
+    elif got == "fail" and c["failure"] not in json.dumps(q):
+        bad += 1
+sys.exit(1 if bad else 0)
+PYV
+IV=examples/third-party/invinoveritas-ledger-chained-held-281
+IH=1659a3bdc027ac296c86d3aeed638371fe9c5de5639a49552aa1f626a7e7ad8c
+# An entry number passed as a length: still a failure, and the failure says which length the value IS at.
+if $C --log $IV/export-303.jsonl --adapter adapters/invinoveritas-ledger-live.json --expect-prefix-head "$IH@281" 2>/dev/null | grep "VLC-L1-1" | grep -q "running head at length 242, not 281"; then ok "an entry number passed as a length fails and names the length the value is at"; else bad "a wrong length no longer names where the held value does match"; fi
+[ "$($C --log $IV/export-303.jsonl --adapter adapters/invinoveritas-ledger-live.json --expect-prefix-head "$IH@281" --json 2>/dev/null | python3 -c "import json,sys;print(json.load(sys.stdin)['requirements']['VLC-L1-1']['status'])")" = "FAIL" ] && ok "naming the right length in the message does not turn the failure into a pass" || bad "a wrong asserted length passed"
+
+JD=examples/third-party/jidec-ledger-chained-held-n417
+PM=2bd0370734df8672752f52b088df34c844712c6d05874abb32274f1a282370cf
+$C --log $JD/export-424.jsonl --adapter $JO --expect-prefix-head "$PM@417" 2>/dev/null | grep -q "NOT by the held value" && ok "a passing prefix anchor says the later records are not anchored by it" || bad "the report no longer states the limit of a prefix anchor"
+$C --log $JD/export-416.jsonl --adapter $JO --expect-prefix-head "$PM@417" 2>/dev/null | grep -q "truncated below the held length" && ok "an export shorter than the held length: 'truncated below the held length'" || bad "truncation below the held length is not named"
+$C --log $JD/export-424-rewritten-at-417.jsonl --adapter $JO --expect-prefix-head "$PM@417" 2>/dev/null | grep -q "no prefix produces the held value" && ok "a rewrite at the held length: 'no prefix produces the held value'" || bad "a rewrite at the held length is not named"
+# Without the option nothing moves: the same export grades as it did, and the report gains no key.
+python3 - <<'PYQ' && ok "without the option: no prefix_head key in any report, and the head form works under another mechanism (observer)" || bad "the prefix option leaks into reports that did not ask for it, or fails under sha256-chain-prefix"
+import json, subprocess, sys
+def rep(*extra):
+    r = subprocess.run([sys.executable, "./conformance.py", "--log", "examples/reference-impl/kernel-witness-L5.jsonl",
+                        "--adapter", "adapters/observer.json", "--json", *extra], capture_output=True, text=True)
+    return json.loads(r.stdout)
+h10 = [json.loads(l) for l in open("examples/reference-impl/kernel-witness-L5.jsonl")][10]["h"]
+a = rep()
+b = rep("--expect-prefix-head", h10 + "@10")
+c = rep("--expect-prefix-head", h10)
+d = rep("--expect-prefix-head", h10 + "@11")
+ok = ("prefix_head" not in a["anchors"] and b["anchors"]["prefix_head"]["matched_at"] == 10
+      and c["anchors"]["prefix_head"]["matched_at"] == 10 and b["structural_level"] == a["structural_level"]
+      and d["requirements"]["VLC-L1-1"]["status"] == "FAIL")
+sys.exit(0 if ok else 1)
+PYQ
+if $C --log examples/L0-plain.jsonl --adapter adapters/tessera-live.json --expect-prefix-head "$PM" >/dev/null 2>&1; then bad "merkle-tlog accepted --expect-prefix-head"; else ok "under merkle-tlog the option is refused and points at --expect-root"; fi
+
+hr
+echo "23. BEHAVIOUR BASELINE -- a companion tool, not a level: an intact log of an agent that has drifted (tools/behaviour_baseline.py)"
+# Synthetic. The drifting run uses only actions the approved runs contain, every one allowed, and its log
+# grades exactly as theirs do. The tool must say OUTSIDE_BASELINE for it, WITHIN_BASELINE for an unchanged
+# run, and must refuse any verdict over a log that fails the checker.
+R23=$(python3 examples/behaviour-baseline-synthetic/build_and_check.py 2>&1 | tr -d '\r') || true
+case "$R23" in
+  *"all nine verdicts as expected"*) ok "nine synthetic cases: unchanged, drifted inside approval, new action, refusals, order, cut log, too short, half length, one baseline run" ;;
+  *) bad "the behaviour-baseline cases do not hold: $(printf '%s' "$R23" | tail -1)" ;;
+esac
+BB=examples/behaviour-baseline-synthetic
+RC23=0
+python3 tools/behaviour_baseline.py --adapter adapters/generic-appjsonl.json --baseline $BB/baseline-1.jsonl $BB/baseline-2.jsonl $BB/baseline-3.jsonl --candidate $BB/candidate-drifting-inside-approval.jsonl --action-fields tool --decision-field verdict >/dev/null 2>&1 || RC23=$?; [ "$RC23" = 1 ] && ok "exit 1 for a run outside its baseline" || bad "the drifting run did not exit 1"
+RC23=0
+python3 tools/behaviour_baseline.py --adapter adapters/generic-appjsonl.json --baseline $BB/baseline-1.jsonl $BB/baseline-2.jsonl $BB/baseline-3.jsonl --candidate $BB/candidate-record-removed.jsonl --action-fields tool --decision-field verdict >/dev/null 2>&1 || RC23=$?; [ "$RC23" = 2 ] && ok "exit 2, no verdict, over a log the checker fails: the record is the floor" || bad "a behaviour verdict was given over a broken log"
+git diff --quiet -- $BB 2>/dev/null && ok "the committed synthetic logs are exactly what the builder writes" || bad "the builder no longer reproduces the committed synthetic logs"
+
+# 1.4.14-draft: sha256-cbor-fields. Synthetic cases (honest, each kind of break, the
+# type guards, a malformed adapter), then the live secure-log capture.
+# 1.4.15-draft: the capture's signed checkpoint is verified by the checker, so the sealed
+# file is L1 on the log alone; the scrubbed file fails VLC-L1-1, the file with an
+# unsealed tail fails VLC-L1-3, and ten cases attack the checkpoint.
+if python3 examples/cbor_fields_cases.py > /dev/null 2>&1; then ok "sha256-cbor-fields: eleven synthetic cases come out as stated"
+else bad "sha256-cbor-fields: a synthetic case did not come out as stated (python3 examples/cbor_fields_cases.py)"; fi
+SLL=examples/third-party/secure-log-live
+slv() { slf=$1; shift; python3 conformance.py --log "$SLL-$slf.jsonl" --adapter adapters/secure-log-live.json --json "$@" \
+        | python3 -c "import json,sys;r=json.load(sys.stdin);q=r['requirements'];print(r['structural_level'],q['VLC-L1-1']['status'],q.get('VLC-L1-3',{}).get('status','-'))" | tr -d '\r'; }
+[ "$(slv sealed)" = "1 PASS PASS" ] && ok "secure-log-live sealed: L1 on the log alone, the signed checkpoint verified by the checker" || bad "secure-log-live sealed: $(slv sealed)"
+case "$(slv scrubbed)" in "0 FAIL "*) ok "secure-log-live scrubbed: VLC-L1-1 FAIL" ;; *) bad "secure-log-live scrubbed: $(slv scrubbed)" ;; esac
+[ "$(slv with-tail)" = "0 PASS FAIL" ] && ok "secure-log-live with an unsealed tail: VLC-L1-3 FAIL" || bad "secure-log-live with-tail: $(slv with-tail)"
+if python3 $SLL/checkpoint_cases.py > /dev/null 2>&1; then ok "secure-log-live: ten cases against the signed checkpoint come out as stated"
+else bad "secure-log-live: a checkpoint case did not come out as stated (python3 $SLL/checkpoint_cases.py)"; fi
+if python3 $SLL/verify_seclog.py > /dev/null 2>&1; then ok "secure-log-live: entries, Merkle roots, checkpoint hashes and Ed25519 signatures verify outside the checker and the library"
+else bad "secure-log-live: verify_seclog.py failed"; fi
 
 hr
 [ "$XFAIL" -gt 0 ] && echo "$XFAIL expected failure(s), each disclosed above with its reason"

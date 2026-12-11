@@ -17,6 +17,18 @@ jobs:
         with: { ref: capture/jidec-signed-report }
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
+      - name: diagnose (no secret values printed)
+        env:
+          VLC_ADMIN_KEY: ${{ secrets.VLC_ADMIN_KEY }}
+        run: |
+          echo "key length: ${#VLC_ADMIN_KEY}"
+          printf %s "$VLC_ADMIN_KEY" | sha256sum | cut -c1-12 | sed 's/^/key fingerprint: /'
+          echo "--- probe with deliberately wrong key (reachability test):"
+          curl -sS -o /tmp/body -w 'status=%{http_code} content-type=%{content_type}\n' -X POST https://vlc-1.moorematthew131.workers.dev/api/sign-report -H 'content-type: application/json' -H 'x-admin-key: wrong-key-probe' -d '{"requirements":[]}' || true
+          head -c 300 /tmp/body; echo
+          echo "--- probe with the real secret:"
+          curl -sS -o /tmp/body2 -w 'status=%{http_code} content-type=%{content_type}\n' -X POST https://vlc-1.moorematthew131.workers.dev/api/sign-report -H 'content-type: application/json' -H "x-admin-key: $VLC_ADMIN_KEY" -d '{"requirements":[]}' || true
+          head -c 300 /tmp/body2; echo
       - name: issue signed report
         env:
           VLC_ADMIN_KEY: ${{ secrets.VLC_ADMIN_KEY }}
@@ -24,8 +36,23 @@ jobs:
           test -n "$VLC_ADMIN_KEY" || { echo "secret VLC_ADMIN_KEY not set"; exit 1; }
           D=$(ls -d capture/runs/jidec-report-* | tail -1)
           HEAD_HEX=$(python3 -c "import json;print(json.load(open('$D/jidec/head.json'))['entry_sha256'])")
-          python3 tools/issue_verified_report_head.py "$D/jidec/export.jsonl" adapters/jidec-ledger-chained.json "$HEAD_HEX" "$D/jidec/verified-report.json" --note "entry_sha256 of the jidec-head-v1 marker from GET /ledger/head at capture time; the same value the stamped nenrin checkpoint entries carry"
-          python3 tools/verify_report.py "$D/jidec/verified-report.json"
+          # build the reference-checker report locally
+          python3 - "$D" "$HEAD_HEX" <<'PY'
+          import json, sys
+          sys.path.insert(0, ".")
+          from conformance import check
+          D, head = sys.argv[1], sys.argv[2]
+          rep = check(f"{D}/jidec/export.jsonl", "adapters/jidec-ledger-chained.json", expect_head=head)
+          rep["expected_head"] = {"value": head, "source_note": "entry_sha256 of the jidec-head-v1 marker from GET /ledger/head at capture time; the same value the stamped nenrin checkpoint entries carry"}
+          json.dump(rep, open("/tmp/rep.json", "w"))
+          print("graded: structural L%s attested L%s" % (rep.get("structural_level"), rep.get("attested_level")))
+          PY
+          # curl authenticates where urllib's header handling does not (runs 4-7)
+          code=$(curl -sS -o /tmp/signed.json -w '%{http_code}' -X POST https://vlc-1.moorematthew131.workers.dev/api/sign-report -H 'content-type: application/json' -H "x-admin-key: $VLC_ADMIN_KEY" --data-binary @/tmp/rep.json)
+          echo "sign-report status: $code"; test "$code" = 200 || { head -c 300 /tmp/signed.json; exit 1; }
+          # never hand over a report we have not verified ourselves, offline
+          python3 tools/verify_report.py /tmp/signed.json
+          cp /tmp/signed.json "$D/jidec/verified-report.json"
       - name: commit
         run: |
           git config user.name "jidec-sign"; git config user.email "actions@users.noreply.github.com"

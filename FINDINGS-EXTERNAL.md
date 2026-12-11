@@ -910,3 +910,313 @@ An over-refusal is also a defect, and this one accuses the adopter of forgery
 for a formatting choice no requirement constrains.
 
 Control: fixture `l3i-uppercase-binding`, expected PASS in the §14 matrix.
+
+## EXT-032 — windowed declarations counted the end marker as a record of the chain
+
+*Source: the JIDEC operator (ogasurfproject-jpg), from a synthetic run in the
+ledger's real export shape, PR #12, 2026-11-28. Fixed in 1.4.6-draft.*
+
+**Medium.** `check_l2_windowed` built its ordinal set from every record, the
+end marker included, while the delivered set already left marker classes out.
+A marker carrying the `n` of the head it binds — the live ledger's numbering —
+read as a duplicate ordinal and failed an honest trail at L1. The template's
+own marker, numbered `n + 1`, hid this but was then reported as a tail record
+awaiting declaration. Marker classes are now left out of the ordinal set, as
+the delivered set does: the marker is the frame, not a record of the chain.
+
+Control: `examples/third-party/jidec-l2-checkpoint-shape-synthetic/`, trail
+`trail-live-marker.jsonl` (the operator's reproduction: the honest template
+with only the marker's numbering changed), expected structural L2.
+
+A second finding from the same run — the declaration lives in the record
+behind `claim_sha256`, bound one step removed, so record edits are not yet
+examined — was open and tracked on PR #12; it is closed as EXT-033 below.
+
+## EXT-033 — a record bound one step removed could be edited without the checker seeing it
+
+*Source: the JIDEC operator (ogasurfproject-jpg), from the same synthetic run
+in the ledger's real export shape, PR #12, 2026-11-28; builder, independent
+verifier and fourteen trails sent the same day under the MIT licence. Fixed in
+1.4.7-draft.*
+
+**Medium.** The JIDEC ledger's entry hash covers `claim_sha256`, and
+`claim_sha256` is the sha256 of the record's bytes, carried on the export line
+as `record_canonical`. The chain binds the record one step removed. The
+checker did not verify that step, so an edit to the record bytes with the
+digest kept passed: the operator's `unbound_edit` trail graded L1 when it is
+L0. Nor could it read a declaration from the record at all, so the honest
+trails graded L1 ("no declaration records found").
+
+Fixed with an opt-in `record_binding` adapter block: sha256 of the record
+string's UTF-8 bytes **exactly as delivered** (no re-canonicalization; the
+producer's key order is kept) must equal the digest field, or the delivered
+set is not the bound set and the verdict is L0. Only then is the parsed record
+read under `@record`, and the coverage guard counts `@record.…` fields as
+anchored only while the digest field is itself in `hash_fields`. A line that
+carries an `@record` member of its own is refused.
+
+Two further checks the same run asked for came with it, both opt-in:
+`signatures.mode: "key_statement_hop"` (a checkpoint is the producer's word
+only if it is signed by a ledger key that a statement signed by the operator
+key, pinned out of band with `--operator-key`, named earlier in the chain) and
+the head cross-check in windowed mode (`loss.head_n_field`,
+`loss.head_hash_field`: the head a checkpoint seals is entry `to` of the window
+it declares).
+
+Control: `examples/third-party/jidec-l2-real-shape-synthetic/`. The operator's
+fourteen trails, byte for byte, grade as their independent verifier does on
+thirteen; the fourteenth (a refusal list one line short) grades L2 by design,
+because the list is a separate file and the export carries only its hash — the
+operator's own table says the same. No adapter without the new blocks moves.
+
+## EXT-034 — one plain-text record made the whole export unreadable under record binding
+
+*Source: the JIDEC operator (ogasurfproject-jpg), reading the 1.4.7-draft
+adapter against the live ledger, PR #12, 2026-11-28. Fixed in 1.4.8-draft.*
+
+**Medium.** The live ledger binds every entry's record the same way, and many
+records are not JSON: entry 399 is a Markdown note (schema `v0-plain`). The
+1.4.7-draft `record_binding` refused any record that was not a JSON object, and
+refused it for the whole delivered set, so one note turned an honest export
+into L0 (`VLC-L1-1 delivered set unreadable: record 0: record binding:
+'record_canonical' is not parseable as JSON`). An over-refusal, and on the
+producer's ordinary output.
+
+Fixed with an opt-in key, as the operator suggested: `record_binding.non_object:
+"bind_only"`. The byte check still runs on every line, so the Markdown records
+are bound too and an edit to one is L0. A record that is not a JSON object is
+then left unlifted: no `@record`, classed by `unbound_class_field` like the end
+marker, and nothing is read from it. Nothing gets weaker: a declaration whose
+bytes do not parse is simply absent, and the window it should close fails
+tiling or the tail check. Ambiguous JSON (duplicate member names, non-finite
+numbers) is still refused in either mode. The default, `"refuse"`, grades
+exactly as 1.4.7-draft did.
+
+Controls in `examples/third-party/jidec-l2-real-shape-synthetic/check_real_shape.py`,
+built from the honest trail by swapping the tail entry's record and re-chaining
+it and the end marker with the operator's own recipe (checked first against the
+honest bytes): a Markdown record grades structural L2 with `"bind_only"` and
+reproduces the operator's L0 without it; the same record edited with its digest
+kept is L0; a JSON array record is L2; a record with duplicate member names is
+still refused; an unlifted line whose own class is the declaration class does
+not grade L2. The adapter in that directory now sets `"bind_only"`; its
+fourteen trails grade as before.
+
+
+## EXT-035 — a log with a record deleted graded the same as the honest one
+
+Raised by the fixtures contributed in #38 (ogasurfproject-jpg, JIDEC ledger),
+case F8, which was asked for in the maintainer's review of that PR. Entry 420
+of a 424-entry export is removed, entries 421 to 424 are re-linked keeping
+their `n`, and the end marker is re-derived. `conformance.py` 1.4.9-draft gave
+that file and the honest export **byte-identical reports**: structural L1,
+VLC-L1-1 and VLC-L1-3 ok. Reproduced by the maintainer on the contributed
+files before any change.
+
+The checker followed the specification. VLC-L1 is about links, the adapter
+declared no ordinal, and a gap in a producer's numbering is VLC-L2's subject —
+which this ledger does not reach. So nothing was mis-graded against the text.
+But a reader shown "L1" for a log that visibly skips from 419 to 421 has been
+told less than the evidence says.
+
+Fixed with an opt-in key, `integrity.ordinal`, in 1.4.10-draft. Where the
+adapter declares the producer's record number, the walk reads it with the
+links.
+
+**The limit, which matters more than the fix.** A removal with the survivors
+renumbered leaves a clean chain and a clean sequence and passes. The ordinal
+walk catches a careless forgery and honest corruption, not a careful one. Only
+a head held independently from after the removal catches both; against the
+genuine head the renumbered file fails VLC-L1-1. The report says this on every
+pass, and the self-test asserts that the renumbered file passes, so the
+sentence cannot be dropped without a red suite.
+
+Controls in `examples/third-party/ordinal-walk/`, built from
+`jidec-ledger-chained-n65.jsonl` with the ledger's recipe (checked first
+against the honest bytes): removed-and-numbering-kept fails; delivered-twice
+fails; removed-and-renumbered passes, and fails against the held head; the
+same files under the adapter with no ordinal declared grade L1 as before; an
+ordinal outside `hash_fields` is refused as an adapter error.
+
+Not ported to the live checker (`worker/core.mjs`): no adapter the live
+endpoint serves declares an ordinal, and the parity sweep (300 pairs) agrees
+with the reference as before. The port is due when a served adapter uses the
+key, as with the windowed mode in 1.4.6-draft.
+
+### EXT-035 — closed in the sensor, 2026-12-03
+
+The same defect was in the reference implementation. The sentinel's records
+carried no position, and its chain is unkeyed, so a captured journal with one
+record removed, every later hash re-derived and HEAD's counts rewritten
+verified as honest: confirmed by experiment on `kernel-witness` output before
+any change, under both the sensor's own verifier and this checker (L4 / L5).
+
+The sensor now numbers every chained record (`"seq"`, from 1, inside the
+chained text; octa-sentinel `5cf116f`). The four reference journals and both
+agent transcripts were re-captured with it and replace the old ones; the
+originals are in `examples/reference-impl/pre-EXT-035/`, byte for byte, graded
+by `adapters/observer-unnumbered.json`. `adapters/observer.json` declares the
+ordinal.
+
+| Journal | pre-EXT-035 capture | re-capture, numbered |
+|---|---|---|
+| kernel-witness-L5 | L4 / L5 (85 events) | **L4 / L5** (300 events, 0 lost) |
+| kernel-witness-with-loss-L5 | L4 / L5 (60 delivered, 1,832 lost) | **L4 / L5** (18 delivered, 1,944 declared lost in-chain) |
+| kernel-witness-honest-session | accepted under `--require-agreement` | accepted under `--require-agreement` |
+| kernel-witness-spoofed-session | substitution signature raised | substitution signature raised |
+| one record removed, chain and HEAD re-derived | **L4 / L5** | **L0** |
+
+**Added 2026-12-06: how those re-captures were made, and what replaces them.**
+The re-captures in the right-hand column were made by hand in a working
+session on 2026-12-03, not on a GitHub-hosted runner as the 2026-09-21
+captures had been. This file did not say so. They are kept byte for byte in
+`examples/reference-impl/hand-capture-2026-12-03/` and still grade L4 / L5.
+
+The reference journals are now captures from a GitHub-hosted Ubuntu 24.04
+runner (octa-sentinel workflow run 47643035455, 2026-12-06, sensor tree
+`459e5028`; `examples/reference-impl/PROVENANCE-2026-12-06.txt`, hashes in
+`SHA256SUMS-2026-12-06`). The capture job held a read-only token; a second job
+committed the files. Nothing was edited after capture.
+
+| Journal | hand capture, 2026-12-03 | hosted runner, 2026-12-06 |
+|---|---|---|
+| kernel-witness-L5 | L4 / L5 (300 events, 0 lost) | **L4 / L5** (306 events, 0 lost) |
+| kernel-witness-with-loss-L5 | L4 / L5 (18 delivered, 1,944 lost) | **L4 / L5** (3,370 delivered, 11,579 declared lost in-chain) |
+| kernel-witness-honest-session | accepted under `--require-agreement` | accepted under `--require-agreement` |
+| kernel-witness-spoofed-session | substitution signature raised | substitution signature raised |
+
+The sensor repository is private, so the run itself cannot be inspected from
+outside; what can be checked here is that the files match the published
+hashes and grade as stated. The journals carry the runner's file paths
+(`/usr/lib/...`, `/home/runner/work/...`), process ids and session ids, and no
+credentials or hostnames; they were scanned before publication.
+
+Two things this does not change. A removal that also renumbers the survivors
+still passes, on these journals as on any other; the self-test asserts it.
+And these captures were made by running the re-capture workflow's steps by
+hand in the maintainer's session sandbox (Linux 6.18, root, tracefs, a cleared
+environment so no session-specific path is journaled), not on a
+GitHub-hosted runner as on 2026-09-21: the session could not dispatch the
+workflow. Re-running `sensor-capture.yml` there would restore that property.
+
+The live checker now implements the ordinal walk, because a served adapter
+declares it; the parity sweep agrees on every served pair.
+
+## EXT-036 — a head held when the log was shorter could not be used (issue 37)
+
+Raised by Toshikatsu Oga, operator of the JIDEC ledger. Two public logs hold
+each other's heads: invinoveritas signs the JIDEC end marker and publishes it,
+and JIDEC keeps invinoveritas's signed heads as ledger entries. Each side's
+held value is older than the other side's current export. `--expect-head`
+takes only the final head, so those values could be checked only by cutting the
+export at the held length by hand, as was done at n 65 in #22. `merkle-tlog`
+had no such gap: `--expect-root` takes a root held at an earlier tree size.
+
+Closed in 1.4.12-draft with `--expect-prefix-head HEX[@N]`. The contributor
+supplied the acceptance test before the option existed: 13 cases over six
+exports (PR 38), including the two limits asked for in review, a rewrite after
+the held length (P4) and a removal with the survivors renumbered (P5), both of
+which must PASS the anchor with the limit stated. All 13 give the expected
+verdict, matched length and ranges under `jidec-ledger-chained-ordinal`; under
+`jidec-ledger-chained` the same, except the removal that keeps its numbering
+(F8), which only an adapter declaring the ordinal can fail.
+
+**Added 2026-12-06 (1.4.16-draft).** The option also takes `HEX#K`, the entry
+number the value was held at, read from the adapter's declared ordinal or from
+`--entry-field`. It removes the subtraction that made an entry number passed
+as a length fail with a misleading reason in review. A number the hash does
+not cover only locates the record, and the report says so. The contributed
+fixtures and their expected results are unchanged; the new cases are in
+`examples/prefix_entry_cases.py`.
+
+Rebuilding an end marker at an earlier length needs to know which of its
+fields move with the length. The checker takes that from the adapter where it
+is declared and otherwise from the delivered log. Reading the recipe from the
+log is safe here for one reason, stated in the code: the result is compared
+with a SHA-256 the verifier brought, so a wrong reading can only fail to
+match, never match falsely.
+
+Not decided here, and still VLC-1's call: whether a second public log counts
+as "obtained independently of the log". The option checks arithmetic. Where
+the value came from is the verifier's assertion, as with `--expect-head`.
+
+Not ported to the live checker.
+
+### EXT-036 — the other direction, 2026-12-04
+
+PR 39 supplied the reverse case: invinoveritas's ledger against its own signed
+head for entry 281, as the JIDEC ledger holds it in entry 423. Nine cases, all
+as stated under 1.4.12-draft, now in the self-test. Verified independently:
+the chain recomputes over 264 rows; the Nostr event's id and BIP-340 signature
+verify; and the JIDEC entry that holds the event has the same claim hash as
+entry 423 of the JIDEC export merged from PR 38, so the two directions are
+bound to each other inside this repository.
+
+Two things that review surfaced.
+
+**These exports grade L0.** The rows carry no end marker, so VLC-L1-3 fails
+with or without the option. The prefix verdict is VLC-L1-1's alone. An anchor
+that holds is not a level.
+
+**N is a count of records, and that is easy to get wrong.** This chain starts
+at entry 40, so the head at entry 281 is the head at length 242. Passing 281
+failed with "rewritten at or below the held length, or it is a different log",
+which is false and sends the reader the wrong way. It still fails; the message
+now adds where the value does match and that N is a count, not an entry
+number. Taking an entry number directly, where an adapter declares the field,
+is left open.
+
+## EXT-037 — a declaration outside the hash was reported as bound
+
+Found by the maintainer on 2026-12-05 while building the L2 adapter promised
+to the invinoveritas ledger's operator on PR 3. Not externally reported; filed
+here because it concerns a third party's chain type and was disclosed to them
+on that thread the same day.
+
+`sha256-hex-join` hashes the previous head and one field, the content digest:
+`head_hash = sha256(content_hash + "|" + prev_head_hash)`. A window
+declaration's interval and counts, written on the export line, are covered by
+nothing. VLC-L2-3 asks whether the declaration is integrity-bound, and in
+windowed mode the test was that each declaration record carries a hash. Under
+this mechanism every record does, so the requirement passed with the counts
+unbound.
+
+**No wrong level was issued.** No adapter combined this mechanism with
+windowed declarations, and a separate rule (every interior record must be the
+link class, because the class is unhashed too) already refused such a log at
+VLC-L1-1. The pass was unearned all the same, and it would have become a wrong
+L2 the day that rule was relaxed.
+
+Closed in 1.4.13-draft, in two parts.
+
+- VLC-L2-3 now fails under this mechanism unless the interval and counts are
+  read from the bound record. The failure names the fields read from the line.
+- Record binding is defined for this mechanism when the digest field is the
+  content field. The ledger's published recipe makes that possible without any
+  change to its chain: `content_hash` is the SHA-256 of
+  `json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))`,
+  so an export that carries that string lets the checker verify the bytes and
+  read the declaration from them.
+
+A correction to what was first posted on PR 3: that comment said the operator
+would need to publish the recipe or carry the bytes. The recipe is already
+published in `chain_spec`; the bytes can be added by whoever builds the export.
+The only thing that has to come from the operator is the checkpoint entry
+itself.
+
+Worked example, synthetic and not endorsed by the operator:
+`examples/third-party/invinoveritas-l2-record-bound-synthetic/`, ten cases,
+in the self-test. Honest two-window and honest-with-tail reach structural L2;
+an undercounted window, an in-window removal and a tail gap do not; changed
+checkpoint bytes are refused at the binding; counts written only on the line
+fail; the same chain exported without bytes grades L1 as it does today.
+
+**The numbering, closed the same day.** As first written the adapter read the
+entry number from the export line, which the hash does not cover, and said so.
+The operator replied on PR 3 within the hour: every chained entry's record has
+an `entry` member, covered by `content_hash`, equal to the entry number
+(checked by them at entries 40, 45, 100 and 300). The adapter now reads
+`@record.entry`. A tenth case changes every line's number and leaves the
+records alone; the grade does not move. The operator also accepted the
+proposed schema name and field names. On the log alone the whole file is still
+re-derivable, as at L1.

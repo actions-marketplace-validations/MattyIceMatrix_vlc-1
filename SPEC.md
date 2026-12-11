@@ -5,7 +5,7 @@
 | | |
 |---|---|
 | Document | VLC-1 |
-| Version | 1.4.5-draft |
+| Version | 1.4.16-draft |
 | Date | 2026-09-12 |
 | Revision history | Annex F |
 | Status | Draft for public comment. Free to implement, free to cite, no licence required. |
@@ -308,6 +308,80 @@ checker, not a finding about the log.
   as carrying no recomputable binding rather than risk a wrong grade;
   producers in this family refuse to seal such values themselves.
 
+- **`sha256-cbor-fields`** *(added in 1.4.14-draft; draft; written for
+  tegmentum/secure-log, captured 2026-12-06; adds no requirement)*:
+  `sha256-canonical-fields` with a different serialization. A record's binding
+  is SHA-256 over one deterministic CBOR array (RFC 8949 section 4.2.1:
+  definite length, shortest-form arguments) holding the adapter's declared
+  `hash_fields` IN THE DECLARED ORDER, the predecessor link among them, each
+  encoded by the type the adapter declares for it in `integrity.cbor_types`:
+  `uint` (a JSON integer from 0 to 2^64-1, CBOR major type 0), `text` (a JSON
+  string, major type 3, UTF-8) or `bytes-hex` (a JSON string of lower-case
+  hexadecimal, encoded as the byte string it names, major type 2). The carried
+  `prev_field` value SHALL equal the recomputed predecessor binding (the
+  EXT-013 link rule), and the `sha256-canonical-fields` preconditions apply
+  unchanged: the link field is among `hash_fields`, the hash field is not, and
+  every field a later requirement reads is covered. An array is positional, so
+  a record that lacks a declared field, or carries a value outside its declared
+  type, SHALL be treated as carrying no recomputable binding rather than be
+  encoded by a guess; the checker encodes no floats, negative integers, maps,
+  tags or indefinite lengths. A producer's signed checkpoint that names the
+  head but is not itself a link in the chain is declared as an end marker with
+  `self_bound: false`. *(1.4.15-draft; adds no requirement)* The adapter MAY
+  further declare it a `signed_checkpoint`: the fields of the signed message in
+  order with their types, which of them the producer takes from the last entry
+  the checkpoint covers, which are constants, the signature field, and the
+  Ed25519 public key. The checker then rebuilds the message as SHA-256 over
+  the same deterministic CBOR array and verifies the signature under THE
+  ADAPTER'S key, never one the log carries. Where the checkpoint states the
+  range of ordinals it covers, that range SHALL end at the last delivered entry
+  with no entry in it missing; where it states a Merkle root, the root is
+  recomputed over those entries' hashes (pairs as SHA-256(left || right), an odd
+  node promoted unchanged). A checkpoint that verifies establishes VLC-L1-3 as a
+  signed tree head does under `merkle-tlog`: dropping records from the tail and
+  rewriting the checkpoint needs the signing key. A declared signed checkpoint
+  that does not verify fails VLC-L1-3 even against a supplied head. A count is
+  still not read from such a marker for VLC-L2-1, and who holds the key is
+  VLC-L5's question. Without `signed_checkpoint`, 1.4.14-draft behaviour is
+  unchanged: VLC-L1-3 is established only against `--expect-head`.
+
+- **A head held at an earlier length** *(added in 1.4.12-draft, issue 37; draft;
+  adds no requirement)*: VLC-L1-1 detects a rewrite only against a root or head
+  held independently of the log. Under `merkle-tlog` a root held at an earlier
+  tree size may be supplied. The hash-chain mechanisms accepted only the final
+  head, so a head a peer held when the log was shorter could be used only
+  against an export cut at that length by hand. A verifier MAY now supply such
+  a value with its length. The running head after exactly that many records
+  SHALL equal it; or, where the adapter's end marker is bound by the chain, the
+  end marker as it stood after that many records, rebuilt by the adapter's own
+  recipe. Without a length, some prefix SHALL produce it and the report SHALL
+  name the length. Otherwise VLC-L1-1 fails, naming which: no prefix produces
+  the value, or the export is shorter than the held length.
+  **What this does not establish.** The held value anchors the records up to
+  its length and nothing after. Later records remain chain-consistent and
+  bound only by the log's own end marker, and the report SHALL say so. A
+  rewrite, a removal or an insertion after the held length is invisible to it.
+
+- **Declared ordinal, `integrity.ordinal`** *(added in 1.4.10-draft, EXT-035;
+  draft; opt-in; adds no requirement to VLC-L1-1..4)*: a chain whose every link
+  recomputes can still have lost a record. Remove one, re-derive the later
+  links and the end marker, leave the survivors' numbers as issued, and no
+  hash is wrong. Where the producer numbers its records and the adapter
+  declares that number (`field`, `start`, default 1, and optionally
+  `end_marker_field`), the verifier SHALL read it during the same walk: each
+  record's value SHALL be a JSON integer one greater than its predecessor's,
+  and a declared marker value SHALL equal the last record's, or VLC-L1-1
+  fails. The field SHALL be one the binding covers; under
+  `sha256-canonical-fields` it SHALL be in `hash_fields`, and the form is not
+  available under `sha256-hex-join`, whose hash covers a digest only.
+  **What this does not establish.** A removal with the survivors renumbered
+  leaves no gap and passes. The walk detects careless tampering and honest
+  corruption; a rewrite of anything after an independently held value is
+  detectable only against a value held from after it. The report SHALL say
+  so whenever the walk passes. An adapter that does not declare an ordinal
+  grades exactly as in 1.4.9-draft; a gap in a producer's numbering there
+  remains what it was, a matter for VLC-L2.
+
 - **`sha256-hex-join`** *(added in 1.4.4-draft, Corrigendum 8, EXT-027; draft;
   contributed in #17)*: a chain over a per-record digest the log already carries.
   Each record's hash is SHA-256 of the record's `content_field` value, the
@@ -371,6 +445,20 @@ delivered set, together with the ordinal at which the sequence starts. It SHALL
 NOT be computed from the ordinals of the records that happened to arrive: that
 quantity moves with the loss it is meant to measure, and cannot show records
 lost from either end of the sequence. *(Clarified by Corrigendum 4, EXT-014.)*
+
+The identity MAY be declared **per window**: the producer emits, inside a
+record subject to L1 binding (a checkpoint), a declaration naming an ordinal
+window `[from, to]` and the counts `{received, refused, lost}` for that
+window, with `received = written-in-window + refused + lost` and the unit
+being the bound record. The verifier closes each window against its own
+count of bound records whose ordinal lies in the window, requires the
+windows to tile the ordinal line from the declared start without gap or
+overlap, and sums `received` over the declarations as `|records produced|`.
+Records after the last declared window are reported as awaiting declaration
+when their ordinals are contiguous; an ordinal gap there is undeclared loss.
+Whether refusals are in scope is the adapter's declared boundary. *(Added in
+1.4.6-draft, shaped with the first operator L2 adoption; reference checker
+`loss.mode: "windowed_declaration"`.)*
 
 **VLC-L2-6** Where the completeness identity does not close, the verifier SHALL
 report the log as **not complete**, and SHALL NOT report it as merely
@@ -914,8 +1002,19 @@ resolves to the newest; the version DOI below pins a particular text.
 | 1.4.1-draft | 2026-09-29 | [10.5281/zenodo.23027758](https://doi.org/10.5281/zenodo.23027758) | **Corrective; published results move.** Corrigendum 6, EXT-022 to EXT-025, from an internal review. (1) An end marker the chain does not bind can no longer carry a structural L1-3 or an L2 produced count: a tail cut with the marker rewritten and no hash recomputed had scored structural L4 / attested L5. Such logs now need `--expect-head` for L1-3, and a bound end marker for L2. The reference-implementation journals fall from L4/L5 to L0 (L1 with an independently held head) until the sensor binds its end marker. (2) VLC-V-3 is enforced by attack: requirements that only read adapter text (L3-6 on a non-enumerable declaration, L4-1 on observation-only or a non-digest field) no longer pass structurally; one residual mapping case is disclosed as an expected failure (EXT-025). (3) Crashes are verdicts; exit codes are 0, 1 and 2 as documented; UTF-8 is decoded strictly; `check()` is importable. `selftest.sh` extended with sections 17–19. |
 | 1.4.2-draft | 2026-09-29 | [10.5281/zenodo.23028240](https://doi.org/10.5281/zenodo.23028240) | **No normative change; results recover.** EXT-022 closed in the sensor: the reference sensor now chains its HEAD record (octa-sentinel `269b176`). The four reference journals were re-captured on live eBPF tracepoints and score structural L4 / attested L5 on the log alone; the loss capture declares 1,832 lost events in-chain. The pre-fix captures are kept byte-for-byte in `examples/reference-impl/pre-EXT-022/` and still score L0 under `adapters/observer-legacy.json`. `adapters/observer.json` declares the end marker bound (`head_field: "head"`). `selftest.sh` runs the EXT-022 attack against both. Also in this version (#10): five MCP/agent gateways scored from live captures in `THIRD-PARTY.md` (agentgateway 1.5.0, Docker MCP Gateway v0.44.1, IBM ContextForge 1.0.11, Lasso MCP Gateway 1.2.1, Bifrost 2.2.3), all L0, with CI asserting that removing the refused call leaves each score unchanged. CI corrected: the JIDEC chained ledger scores L0 on the log alone under the 1.4.1 checker (its end marker is not chained) and L1 against its Bitcoin-stamped head; the CI expectation had not been updated with Corrigendum 6. |
 | 1.4.3-draft | 2026-09-30 | [10.5281/zenodo.23063984](https://doi.org/10.5281/zenodo.23063984) | **No normative requirement changed; one mechanism added to the reference checker; one published result moves.** Corrigendum 7, EXT-026, from the Trillian Tessera live capture: an RFC 6962 Merkle transparency log (C2SP tlog-tiles, signed checkpoint) scored integrity L0, the scrubbed file identically to the full one, because every mechanism the checker could recompute was a hash chain. Added §4.1 and the `merkle-tlog` mechanism: the tree is recomputed over the entries, the checkpoint's size and root must equal it (the checkpoint is the VLC-L1-3 end marker), `--expect-root` / `--expect-head` take held checkpoint roots, and a C2SP signed-note Ed25519 signature is verified only when the adapter supplies the key, otherwise reported as not performed. Tessera full file L0 → **L1**; scrubbed file stays L0 and now fails VLC-L1-1. No existing mechanism's result moves. |
-| 1.4.5-draft | 2026-11-25 | pending | **No normative requirement changed; one mechanism added to the reference checker.** `sha256-chain-jcs-nested` (SS4.1): RFC 8785 canonicalization with a nested hash member and a carried predecessor link, written for the halo-record Runtime Record family and offered upstream (bkuan001/halo-record#15). Mutation vectors in `examples/mechanism_cases.py` (honest, tampered, link-edited, reordered, interior-deleted, tail-truncated); the link-edited vector caught and fixed a first-cut error in the checker's own recompute (overwriting the carried link before hashing hid an edited `prev_hash`). A synthetic schema-shaped trail (`examples/third-party/halo-record-synthetic/`, labelled synthetic, not produced by halo-record's code) grades **L1-1 PASS / L0 on the log alone** -- truncation undetectable without an in-band end marker, matching the producer's own statement that the chain is integrity, not completeness. No existing mechanism's result moves. |
 | 1.4.4-draft | 2026-09-30 | [10.5281/zenodo.23067353](https://doi.org/10.5281/zenodo.23067353) | **No normative requirement changed; one mechanism added to the reference checker, contributed from outside; two published results move.** Corrigendum 8, EXT-027, from the invinoveritas verdict-ledger capture: a chain over carried per-record digests (`head = SHA-256(content_hash + "\|" + prev_head)`, head broadcast as a signed Nostr event) had to be declared `none`. Added `sha256-hex-join` (#17, by the ledger's operator) with interior records pinned to `link_class`, since the class is outside the hash, and `end_marker.content_json_field`. The ledger scores L0 on the log alone and **L1** with its signed head; the truncated file now fails VLC-L1-1. Also in this version: the JIDEC ledger bound its end marker (#12), and its new capture scores **L1 on the log alone**; the older capture is kept as a control. |
+| 1.4.5-draft | 2026-11-25 | pending | **No normative requirement changed; one mechanism added to the reference checker.** `sha256-chain-jcs-nested` (SS4.1): RFC 8785 canonicalization with a nested hash member and a carried predecessor link, written for the halo-record Runtime Record family and offered upstream (bkuan001/halo-record#15). Mutation vectors in `examples/mechanism_cases.py` (honest, tampered, link-edited, reordered, interior-deleted, tail-truncated); the link-edited vector caught and fixed a first-cut error in the checker's own recompute (overwriting the carried link before hashing hid an edited `prev_hash`). A synthetic schema-shaped trail (`examples/third-party/halo-record-synthetic/`, labelled synthetic, not produced by halo-record's code) grades **L1-1 PASS / L0 on the log alone** -- truncation undetectable without an in-band end marker, matching the producer's own statement that the chain is integrity, not completeness. No existing mechanism's result moves. |
+| 1.4.6-draft | 2026-11-28 | pending | **No normative requirement changed; one declaration form added.** Windowed completeness declarations (SS5, under VLC-L2-5): the producer declares `production_count {from, to, received, refused, lost}` inside an L1-bound checkpoint record, per window; the verifier closes each window, requires the windows to tile, and sums `received` as the produced count. Shaped with the first operator L2 adoption (issue #12): declaration inside the chained+stamped checkpoint, refusals in scope from the first window, the undeclared tail reported as awaiting declaration (contiguous) or failed (gapped). Reference checker: `loss.mode: "windowed_declaration"`; synthetic worked example `examples/third-party/jidec-l2-checkpoint-shape-synthetic/` (honest L2; undercounted window, hidden in-window drop and tail gap all fail). Live-checker port deferred until a served adapter uses the mode. Also added (same draft, no normative change): the `sha256-prev-join-raw` mechanism — hash = SHA-256(hex(prev) + separator + raw record minus its trailing seal members), the shape of JavaScript ledgers built on `JSON.stringify`, whose key order is insertion order and therefore not canonical, so the checker strips raw text rather than re-serializing; the end marker in this family is typically an out-of-chain signed statement, anchored as the independently supplied head. Seven mechanism cases in `examples/mechanism_cases.py` (honest, anchored and unanchored tail, edit, interior delete, relink-reseal, truncate-with-marker-rewrite). No existing mechanism's or mode's result moves. |
+| 1.4.7-draft | 2026-11-28 | pending | **No normative requirement changed; three opt-in adapter forms added (EXT-033).** Record binding (`record_binding`): a record bound one step removed — the entry hash covers a digest, the digest is sha256 of the record bytes carried on the line — is verified by its bytes exactly as delivered, then read under `@record`; a mismatch is L0, and `@record` fields count as anchored only while the digest is hashed. Signed declarations (`signatures.mode: "key_statement_hop"`, under VLC-L2-3): the verifier pins the operator key out of band (`--operator-key`); a key statement signed by it names a ledger key; each declaration must be signed by a ledger key named earlier in the chain. Head cross-check in windowed mode (`loss.head_n_field`, `loss.head_hash_field`, under VLC-L2-2): the head a checkpoint seals is entry `to` of the window it declares. Shaped with the JIDEC operator's synthetic run in the ledger's real export shape (PR #12); worked example `examples/third-party/jidec-l2-real-shape-synthetic/` (their fourteen trails, byte for byte). No existing mechanism's or mode's result moves. |
+| 1.4.8-draft | 2026-11-28 | pending | **No normative requirement changed; one opt-in adapter key added (EXT-034).** `record_binding.non_object`: `"refuse"` (the default, exactly as 1.4.7-draft) or `"bind_only"`. With `"bind_only"`, a bound record whose bytes are not a JSON object (a Markdown note, say) is still byte-checked against its digest, so an edit is still L0, but it is not lifted to `@record`; the line is classed by `unbound_class_field`, as the end marker is, and nothing is read from it. A declaration whose bytes do not parse is therefore absent, and its window fails tiling or the tail check. JSON that is ambiguous (duplicate member names, non-finite numbers) is refused in either mode. Reported by the JIDEC operator from the live ledger, which binds plain-text records the same way (PR #12). No existing adapter's result moves. |
+| 1.4.9-draft | 2026-11-28 | pending | **No normative requirement changed; one optional declaration field added.** `loss.refused_complete_since_field` (windowed mode, under VLC-L2-5): the ordinal from which every refusal in a window is counted, for a ledger whose first declared window starts before refusals were counted. Rules as the JIDEC operator named them (PR #12): a JSON integer with `from <= v <= to + 1`; only the first window may have `v > from`; the window still closes as before. The span `from..v-1` makes no refusal claim and is reported as a boundary stated in the declaration, not as a loss. An absent field reads as `from`, the meaning a declaration had before. Requires `refused_field`. No existing adapter's result moves. |
+| 1.4.10-draft | 2026-12-03 | pending | **No normative requirement changed; one opt-in adapter key added (EXT-035).** `integrity.ordinal` (SS4.1): where the adapter declares the producer's record number, the L1 walk reads it with the links, so a record removed with the later links re-derived and the numbering left as issued fails VLC-L1-1. Raised by fixtures contributed in #38: the unchanged checker gave a byte-identical report for an honest export and one with a record deleted. The limit is stated in the report and asserted in the self-test: a removal with the survivors renumbered passes, and only a head held from after it catches that. New adapter variant `jidec-ledger-chained-ordinal`; `jidec-ledger-chained` and every other adapter grade as before. Controls in `examples/third-party/ordinal-walk/`. |
+| 1.4.11-draft | 2026-12-03 | pending | **No normative requirement changed; the reference journals are re-captured and one adapter now declares the ordinal.** EXT-035 closed in the sensor: it numbers every chained record from 1, inside the chained text (octa-sentinel `5cf116f`). The four reference journals and both agent transcripts were re-captured with it on live eBPF tracepoints (Linux 6.18) and replace the old ones; the originals are kept byte-for-byte in `examples/reference-impl/pre-EXT-035/` and grade as published under the new `adapters/observer-unnumbered.json`. `adapters/observer.json` now declares `integrity.ordinal` on `seq`, so a record removed from a reference journal with the chain and HEAD re-derived grades L0 where it graded L4 / L5. All four re-captures score structural L4 / attested L5; the honest witness pair reconciles and the spoofed pair raises the substitution signature. The ordinal walk is ported to the live checker (`worker/core.mjs`), which serves `observer-unnumbered` as well. Unlike the 2026-09-21 re-capture, these were not made on a GitHub-hosted runner: the session could not dispatch the workflow, so its steps were run by hand in the maintainer's session sandbox. |
+| 1.4.12-draft | 2026-12-04 | pending | **No normative requirement changed; one verifier option added (issue 37).** `--expect-prefix-head HEX[@N]` (SS4.1): a head held independently of the log at an earlier length, for the hash-chain mechanisms, as `--expect-root` already allows under `merkle-tlog`. Two forms: the running head after N records, and, under `sha256-canonical-fields` with a chain-bound end marker, the end marker rebuilt as it stood after N records. Two named failures: no prefix produces the value; the export is shorter than the held length. The report states the limit on every pass: records after the held length are chain-consistent only. Proposed by the JIDEC ledger's operator, whose 13 contributed cases (PR 38) are the acceptance test and run in the self-test under both JIDEC adapters. Opt-in: a report gains the `prefix_head` key only when the option is used. Not in the live checker. |
+| 1.4.13-draft | 2026-12-05 | pending | **No normative requirement changed; one opt-in adapter form extended and one check corrected (EXT-037).** Record binding (`record_binding`, 1.4.7-draft) is now also defined under `sha256-hex-join`, on one condition: `digest_field` is `integrity.content_field`. That mechanism hashes the previous head and one field, the content digest, so the chain covers the digest and the digest covers the record bytes carried on the line; a digest in any other field is unhashed and the adapter is refused. A class read from the bound record (`@record.…`) is inside the binding, so the rule that every interior record be the link class applies only to lines that carry no bound record. **Corrected:** under `sha256-hex-join`, VLC-L2-3 passed for a windowed declaration whenever the declaration record carried a hash, although its interval and counts, read from the line, are outside every hash. It now fails unless they are read from the bound record. No issued result moves: no adapter combined this mechanism with windowed declarations, and the link-class rule already refused such a log at VLC-L1-1. Worked example `examples/third-party/invinoveritas-l2-record-bound-synthetic/` (synthetic; the operator accepted the checkpoint's names on PR 3 and has published no checkpoint; ten cases) and the proposed adapter `adapters/invinoveritas-ledger-l2.json`. The entry number is read from the bound record too (`@record.entry`; the operator confirmed on PR 3 that every chained record carries it), so the numbering is inside the hash. On the log alone the file is re-derivable, as at L1. Not in the live checker. |
+| 1.4.14-draft | 2026-12-06 | pending | **No normative requirement changed; one mechanism added to the reference checker.** `sha256-cbor-fields` (SS4.1): a hash over a deterministic CBOR array of the adapter's declared fields in the declared order, each with a declared type (`uint`, `text`, `bytes-hex`), with the carried predecessor link checked as under `sha256-canonical-fields`. Written for tegmentum/secure-log, the first producer scored whose entries are hashed as CBOR rather than JSON or raw text; before it the only honest declaration for such a log was `none`. A value outside its declared type has no recomputable binding. The producer's signed checkpoint is read as an end marker that is not self-bound, so on the log alone VLC-L1-3 is not established and the scored capture is L0 (L1 against the signed head supplied with `--expect-head`); the checker does not verify the checkpoint signature, the Merkle root or the checkpoint chain under this mechanism, and `examples/third-party/secure-log-live/verify_seclog.py` does. Cases: `examples/cbor_fields_cases.py`. No existing adapter, mechanism or verdict changes. |
+| 1.4.15-draft | 2026-12-06 | pending | **No normative requirement changed; one opt-in adapter form added.** Under `sha256-cbor-fields`, an end marker that is not a chain link may be declared a `signed_checkpoint` (SS4.1): the checker rebuilds the signed message, verifies its Ed25519 signature under the adapter's key, and checks the stated range and Merkle root against the delivered entries. Decided by the maintainer the same day 1.4.14-draft was merged: a signed checkpoint is treated as the signed tree head is under `merkle-tlog`, not as the unsigned-to-the-checker export marker is under `sha256-prev-join-raw`. Effect on the one adapter that declares it: the secure-log sealed capture goes from L0 on the log alone (L1 against a supplied head) to **L1 on the log alone**; it still fails VLC-L2-1, because a count is read only from a marker the chain binds. A declared signed checkpoint that does not verify fails VLC-L1-3 even with `--expect-head`. Cases: `examples/third-party/secure-log-live/checkpoint_cases.py`. No other adapter, mechanism or verdict changes. |
+| 1.4.16-draft | 2026-12-06 | pending | **No normative requirement changed; one form added to a verifier option.** `--expect-prefix-head HEX#K` states the ENTRY NUMBER a head was held at, where `HEX@N` states a count of records. In review of the reverse-direction fixtures a contributor's entry number was passed as a length on a chain starting at entry 40 and the refusal was right and its reason wrong; 1.4.12-draft corrected the sentence, and this removes the subtraction. K is read from `integrity.ordinal.field`, or from the field named by `--entry-field` where the mechanism cannot bind one (`sha256-hex-join`). K locates a record and then stands for the length; a number the hash does not cover cannot produce a false match, because the head at the located record must equal a value the verifier brought, and the report states that such a number is not shown to be the entry's own (`anchors.prefix_head.located_by.hash_bound`). No adapter changes; no report without `#K` gains a key. `examples/prefix_entry_cases.py`, 19 cases over both contributed fixture sets. |
 
 The 1.1.1 entry is kept in the normative document rather than in a release note
 on purpose. `VLC-E-2` says an incomplete citation is worse than none; a
