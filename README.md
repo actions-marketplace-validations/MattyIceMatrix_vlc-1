@@ -137,6 +137,12 @@ python3 conformance.py --log examples/L2-looks-complete.jsonl \
                        --adapter adapters/generic-appjsonl.json
 ```
 
+A large log? Add `--low-memory` (added 2026-12-18): the same report, from a
+reader that keeps only each record's line. Measured on 200,000 records with
+`tools/bench_low_memory.py`: 181 MB peak instead of 439 MB, a little slower. A report that differs from the
+default reader's on any log in this repository fails CI
+(`tools/low_memory_parity.py`).
+
 ## In your CI, in three lines (added 2026-11-25)
 
 ```yaml
