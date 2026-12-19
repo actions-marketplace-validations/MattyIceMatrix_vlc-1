@@ -94,3 +94,26 @@ proofs are committed alongside the old ones, which stay in history as what was k
 Until that day, the nightly upgrade pass is the whole policy. A reader who needs a stricter
 deadline than "credibly threatened" should apply their own and treat an un-renewed proof past
 it as "cannot be determined", not as invalid.
+
+**OCTA Egress, Interlock, Bot Gate and MCP Gate (added 19 Dec 2026).** The outbound decision point
+`https://octa-egress.moorematthew131.workers.dev` serves its own journal at `/v1/egress/journal/<day>.jsonl`
+and the Interlock grant journal at `/v1/interlock/journal/<day>.jsonl`. `.github/workflows/live-evidence-egress.yml`
+grades both nightly with `adapters/octa-egress.vlc1-adapter.v1.json` and `adapters/octa-interlock.vlc1-adapter.v1.json`
+and anchors them on `live-anchors` as `live/<day>/egress.jsonl` and `interlock.jsonl`; the OCTA Bot Gate journal (from `octa-botgate`, `/_octa/botgate/journal/<day>.jsonl`) is anchored the same way as `botgate.jsonl`. Adapters for OCTA Bot Gate
+(`octa-botgate`) and OCTA MCP Gate (`octa-mcpgate`) are here too. All four are first-party with **no independent
+witness yet**, so their attested level stops below L5 by design. OCTA Egress signs what it forwards (Web Bot Auth);
+its public key directory is `/.well-known/http-message-signatures-directory` on the same host.
+
+## OCTA Egress witness (added 2026-12-19)
+
+Since 19 Dec the office's outbound requests go through octa-witness, which records each one before Egress's
+answer comes back. `live-evidence-egress-witness.yml` (01:35 UTC, backup 04:35) fetches the witness's record for
+the previous day, grades it with `adapters/octa-witness-egress.vlc1-adapter.v1.json`, reconciles it both ways
+against the already-anchored Egress journal with `tools/reconcile_egress_day.py`, and anchors the record, its grade
+and the reconcile result. `adapters/octa-egress.vlc1-adapter.v2.json` grades the same Egress journal with the
+reconciliation declared; v1 is unchanged.
+
+First live check (19 Dec, part day): witness record structural L4 / attested L5; all 8 witnessed decisions match
+the journal; the 10 decisions made before the witness existed (seq 0 to 9) show as claimed_not_witnessed, as they
+should. 20 Dec is the first full day routed through the witness. Bot Gate is not witnessed: its callers reach it
+directly.
