@@ -15,7 +15,7 @@ forgeries of a real production day, caught on camera. Think you can do better?
 [**Break VLC-1**](challenge/CHALLENGE.md) is a standing forgery challenge against
 the anchored bytes, hall of fame included. (Added 2026-12-17.)
 
-*Current version **1.4.17-draft**, packaged as `vlc-check` 1.1.0 on PyPI. The newest
+*Current version **1.4.20-draft**, packaged as `vlc-check` 1.2.0 on PyPI. The newest
 version with a DOI is 1.4.17-draft ([10.5281/zenodo.25205213](https://doi.org/10.5281/zenodo.25205213));
 1.4.5 to 1.4.16 were not deposited one by one, and the 1.4.17-draft archive carries their history. The badge is the concept DOI and always resolves to
 the newest deposited version; [`SPEC.md` Annex F](SPEC.md) is the revision history, with
@@ -445,3 +445,34 @@ by an independent reviewer whose own reader paired the logs this way (credited b
 Credit: the pairing comes from Toshikatsu Oga (The HORIZONs Co., Ltd.), whose independent second reader paired the
 anchored 16, 17 and 18 December logs this way, agreed with `reconcile.json` on every day, and caught seven planted faults.
 Credited with his consent (20 December 2026).
+
+### Pairs cross-check against the real checker (added 2026-12-21)
+
+`tools/crosscheck_pairs_day.py` re-runs the real `conformance.py` on each paired day, with the very adapter the
+nightly grade used (found by SHA-256), and requires the decision count the checker states, the decision records in
+the journal file and the decisions `pairs.json` accounts for to agree, and the witness records naming a decision to
+match the witness side of `pairs.json`. The nightly `live-evidence-crosscheck` workflow commits `crosscheck.json`
+(and `site-crosscheck.json`) beside `pairs.json`. Cases and planted bugs: `examples/pairs-crosscheck/cases.py`
+(selftest 31). The idea, testing a reader against the real checker inside Actions rather than against a copy of its
+rules, is Toshikatsu Oga's (The HORIZONs Co., Ltd.).
+
+### A not-before floor from drand (added 2026-12-21)
+
+The live days can prove when an entry existed *by* (the OpenTimestamps anchor on each night's heads), but until now
+not that it did not exist *before* some time. The as-of-T exchange with Justin Dobson (sebbi.pro) showed the gap:
+his entry carried a drand beacon and could answer "not held" at a time before it; ours could only answer "not shown".
+
+OCTA's v2 chains can now put a [drand](https://drand.love) beacon (default network: round, randomness, signature)
+into each new day's `EPOCH_START`. A v2 root hashes the whole `EPOCH_START`, so every record of that day was written
+after the beacon's round time. `tools/beacon_floor.py` reads it back:
+
+```
+python3 -I tools/beacon_floor.py live/<day>/journal.jsonl
+{"file":"...","floor":"2026-12-12T19:23:00Z","round":6722412}
+```
+
+It checks that the day is v2, that the root covers the beacon, that the randomness is SHA-256 of the signature and
+that the round time matches the drand schedule. It does not check the BLS signature (kept in the record so anyone
+can) or the rest of the chain (`conformance.py` does). A day started while the relay was down says so in-chain
+(`beacon_unavailable`) and has no floor. Cases and three planted bugs: `examples/beacon-floor/cases.py`, run by the
+self-test. The switch on the OCTA side is opt-in, and the live days carry no beacon until it is turned on.
