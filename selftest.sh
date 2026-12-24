@@ -1608,6 +1608,30 @@ case "$R33" in
 esac
 
 hr
+echo "34. WORKFLOW STEPS -- the nightly key-pin step run against a wrong key, from its own text (added 2026-12-24)"
+R34=$(python3 -I tools/test_workflow_steps.py 2>&1 | tail -1) || true
+case "$R34" in
+  "workflow-steps: all hold, 3 of 3 mutants killed") ok "workflow steps: first use pins, same key passes, a different key fails naming the pin, a bad statement fails, a missing one stands down; 3 of 3 planted bugs in the step caught" ;;
+  *) bad "workflow-steps: $R34 (python3 tools/test_workflow_steps.py)" ;;
+esac
+
+hr
+echo "35. RE-GRADE PROOF -- planted drift in a stored grade must be reported (added 2026-12-24; the full re-grade runs in CI against live-anchors)"
+R35=$(python3 -I tools/regrade_anchored.py --anchors examples/regrade-fixture --prove 2>&1 | tail -1) || true
+case "$R35" in
+  "regrade-prove: 4 of 4 planted cases behaved"*) ok "re-grade: a moved level, a moved requirement status and a vanished adapter are each reported; a stated move passes" ;;
+  *) bad "regrade-prove: $R35 (python3 tools/regrade_anchored.py --anchors examples/regrade-fixture --prove)" ;;
+esac
+
+hr
+echo "36. GRADE WITHOUT AN ADAPTER -- tools/grade.py picks the right adapter from the log's own fields (added 2026-12-24)"
+R36=$(python3 -I tools/grade.py --selftest 2>&1 | tail -1) || true
+case "$R36" in
+  "grade-selftest: all hold, 1 of 1 mutants killed") ok "grade: CloudTrail digests, the demo log and a Docker MCP capture each pick their adapter; the grade equals a direct run; scoring disabled is caught" ;;
+  *) bad "grade-selftest: $R36 (python3 tools/grade.py --selftest)" ;;
+esac
+
+hr
 [ "$XFAIL" -gt 0 ] && echo "$XFAIL expected failure(s), each disclosed above with its reason"
 if [ "$FAIL" = "0" ]; then echo "SELFTEST PASS"; else echo "SELFTEST FAIL"; fi
 exit $FAIL
